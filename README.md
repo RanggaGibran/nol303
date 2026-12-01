@@ -55,7 +55,7 @@ Isi variabel opsional di `.env` (seperti `AI_BASE_URL`, `AI_API_KEY`, `AI_MODEL`
 Untuk kerja tim (2-4 orang) dan menjalankan di background Linux (`systemd --user`):
 
 ```bash
-.venv/bin/nol303 serve --host 127.0.0.1 --port 8080
+.venv/bin/nol303 serve --host 127.0.0.1 --port 3030
 
 # Contoh setup background service di board Debian (opsional)
 mkdir -p ~/.config/systemd/user
