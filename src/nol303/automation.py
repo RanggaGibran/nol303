@@ -62,6 +62,7 @@ def run_auto_cycle(
     verify_fn: Callable[..., dict[str, int]] | None = None,
 ) -> CycleStats:
     """Execute one fault-isolated OSINT discovery + C++ probe verification cycle."""
+    db.release_expired_batches()
     inserted_by_source: dict[str, int] = {}
     errors: list[str] = []
 
@@ -148,6 +149,7 @@ def run_auto_loop(
     history: list[CycleStats] = []
     idx = 0
 
+    run_verify = verify_fn or run_verification
     while not stopper.is_set():
         stats = run_auto_cycle(
             db,
@@ -164,6 +166,20 @@ def run_auto_loop(
             search_fn=search_fn,
             verify_fn=verify_fn,
         )
+        # Drain pending discovered queue quickly without sleeping if backlog remains.
+        for _ in range(2):
+            if stopper.is_set():
+                break
+            if db.get_stats().get("discovered", 0) <= 0:
+                break
+            try:
+                extra = run_verify(db, settings, limit=verify_limit, use_ai=use_ai)
+                for k, v in extra.items():
+                    stats.verified_counts[k] = stats.verified_counts.get(k, 0) + v
+            except Exception as exc:
+                stats.errors.append(f"verify_drain: {exc}")
+                break
+
         history.append(stats)
         if on_cycle is not None:
             on_cycle(stats)

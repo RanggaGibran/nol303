@@ -198,7 +198,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "serve":
-        app = create_app(db_path)
+        app = create_app(db_path, settings=settings)
         uvicorn.run(app, host=args.host, port=args.port)
         return 0
 

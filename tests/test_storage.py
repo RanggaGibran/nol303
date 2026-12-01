@@ -316,3 +316,34 @@ def test_unexpanded_mirror_seeds_and_report_summary(tmp_path: Path):
     assert summary["isp_blocked_count"] == 1
     assert summary["latency_ms"]["avg"] == 150.0
     assert summary["total_scan_runs"] == 1
+
+
+def test_release_expired_batches_active_listing_and_ready_counts(tmp_path: Path):
+    db = Database(tmp_path / "ttl.db")
+    db.init_schema()
+    u_clean = normalize_url("https://clean1.example")
+    u_isp = normalize_url("https://isp1.example")
+    u_red = normalize_url("https://red1.example")
+    db.upsert_candidates([(u_clean, "m", None), (u_isp, "m", None), (u_red, "m", None)])
+    db.save_verification(u_clean.canonical_key, status="verified_positive", category="judol", confidence=0.9, reason="ok", isp_blocked=False, is_redirector=False, network_stage="ok", http_status=200, final_url=u_clean.submit_url)
+    db.save_verification(u_isp.canonical_key, status="verified_positive", category="judol", confidence=0.9, reason="isp", isp_blocked=True, is_redirector=False, network_stage="ok", http_status=200, final_url=u_isp.submit_url)
+    db.save_verification(u_red.canonical_key, status="verified_positive", category="judol", confidence=0.9, reason="302", isp_blocked=False, is_redirector=True, network_stage="ok", http_status=302, final_url=u_clean.submit_url)
+
+    stats = db.get_stats()
+    assert stats["ready_clean"] == 1
+    assert stats["ready_isp_blocked"] == 1
+    assert stats["ready_redirector"] == 1
+
+    b_expired = db.claim_batch("old_op", size=1, ttl_minutes=-5)
+    assert len(b_expired.items) == 1
+    assert db.get_stats()["ready_clean"] == 0
+
+    # list_active_batches & claim_batch should auto-release expired batches.
+    assert db.list_active_batches() == []
+    assert db.get_candidate(u_clean.canonical_key).status == "verified_positive"
+
+    b_fresh = db.claim_batch("new_op", size=1, ttl_minutes=30)
+    active = db.list_active_batches()
+    assert len(active) == 1
+    assert active[0]["batch_id"] == b_fresh.batch_id
+    assert active[0]["urls"] == ["https://clean1.example"]

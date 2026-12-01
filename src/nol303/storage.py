@@ -306,6 +306,7 @@ class Database:
 
         with self._connect(isolation_level=None) as conn:
             conn.execute("BEGIN IMMEDIATE")
+            self._release_expired_in_tx(conn, now)
             if max_per_root > 0:
                 rows = conn.execute(
                     f"""
@@ -496,12 +497,102 @@ class Database:
             )
             return int(cur.lastrowid or 0)
 
+    def _release_expired_in_tx(self, conn: sqlite3.Connection, now_iso: str) -> int:
+        expired_rows = conn.execute(
+            """
+            SELECT batch_id FROM batches
+            WHERE status = 'claimed' AND expires_at <= ?
+            """,
+            (now_iso,),
+        ).fetchall()
+        if not expired_rows:
+            return 0
+        expired_ids = [str(r["batch_id"]) for r in expired_rows]
+        placeholders = ",".join("?" for _ in expired_ids)
+        cur = conn.execute(
+            f"""
+            UPDATE candidates
+            SET status = 'verified_positive', batch_id = NULL, updated_at = ?
+            WHERE status = 'claimed' AND batch_id IN ({placeholders})
+            """,
+            (now_iso, *expired_ids),
+        )
+        conn.execute(
+            f"""
+            UPDATE batches
+            SET status = 'released', notes = COALESCE(notes, 'auto-expired')
+            WHERE batch_id IN ({placeholders})
+            """,
+            (*expired_ids,),
+        )
+        return int(cur.rowcount)
+
+    def release_expired_batches(self, now_iso: str | None = None) -> int:
+        now = now_iso or _utc_now()
+        with self._connect(isolation_level=None) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            released = self._release_expired_in_tx(conn, now)
+            conn.commit()
+        return released
+
+    def list_active_batches(self, limit: int = 20) -> list[dict[str, object]]:
+        self.release_expired_batches()
+        with self._connect() as conn:
+            batch_rows = conn.execute(
+                """
+                SELECT batch_id, claimed_by, claimed_at, expires_at, size
+                FROM batches
+                WHERE status = 'claimed'
+                ORDER BY claimed_at DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+            out: list[dict[str, object]] = []
+            for row in batch_rows:
+                url_rows = conn.execute(
+                    """
+                    SELECT submit_url FROM candidates
+                    WHERE batch_id = ? AND status = 'claimed'
+                    ORDER BY confidence DESC, created_at ASC
+                    """,
+                    (row["batch_id"],),
+                ).fetchall()
+                urls = [str(u["submit_url"]) for u in url_rows]
+                if not urls:
+                    continue
+                out.append(
+                    {
+                        "batch_id": str(row["batch_id"]),
+                        "claimed_by": str(row["claimed_by"]),
+                        "claimed_at": str(row["claimed_at"]),
+                        "expires_at": str(row["expires_at"]),
+                        "size": len(urls),
+                        "urls": urls,
+                    }
+                )
+        return out
+
     def get_stats(self) -> dict[str, int]:
         with self._connect() as conn:
             rows = conn.execute(
                 "SELECT status, COUNT(*) AS cnt FROM candidates GROUP BY status"
             ).fetchall()
-        return {row["status"]: int(row["cnt"]) for row in rows}
+            ready_row = conn.execute(
+                """
+                SELECT
+                    SUM(CASE WHEN isp_blocked = 0 AND is_redirector = 0 THEN 1 ELSE 0 END) AS ready_clean,
+                    SUM(CASE WHEN isp_blocked = 1 THEN 1 ELSE 0 END) AS ready_isp_blocked,
+                    SUM(CASE WHEN isp_blocked = 0 AND is_redirector = 1 THEN 1 ELSE 0 END) AS ready_redirector
+                FROM candidates
+                WHERE status = 'verified_positive'
+                """
+            ).fetchone()
+        stats = {row["status"]: int(row["cnt"]) for row in rows}
+        stats["ready_clean"] = int((ready_row["ready_clean"] or 0) if ready_row else 0)
+        stats["ready_isp_blocked"] = int((ready_row["ready_isp_blocked"] or 0) if ready_row else 0)
+        stats["ready_redirector"] = int((ready_row["ready_redirector"] or 0) if ready_row else 0)
+        return stats
 
     def list_unexpanded_positive_urls(self, limit: int = 10) -> list[str]:
         with self._connect() as conn:

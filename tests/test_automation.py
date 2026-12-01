@@ -109,3 +109,47 @@ def test_run_auto_loop_respects_max_cycles_and_formats_report(tmp_path: Path):
     assert "Laporan Nol303" in report_md
     assert "crtsh" in report_md
     assert "\u2014" not in report_md
+
+
+def test_run_auto_loop_drains_discovered_backlog_inside_cycle(tmp_path: Path):
+    db = Database(tmp_path / "drain.db")
+    db.init_schema()
+    urls = [normalize_url(f"https://backlog{i}.example") for i in range(3)]
+    db.upsert_candidates([(u, "manual", None) for u in urls])
+
+    verify_calls = 0
+
+    def fake_verify(db_obj, settings, limit=1, use_ai=True):
+        nonlocal verify_calls
+        verify_calls += 1
+        pending = db_obj.list_candidates("discovered", limit=limit)
+        for rec in pending:
+            db_obj.save_verification(
+                rec.canonical_key,
+                status="verified_positive",
+                category="judol",
+                confidence=0.9,
+                reason="ok",
+                isp_blocked=False,
+                is_redirector=False,
+                network_stage="ok",
+                http_status=200,
+                final_url=rec.submit_url,
+            )
+        return {"verified_positive": len(pending)}
+
+    run_auto_loop(
+        db,
+        Settings(),
+        interval_sec=0.0,
+        max_cycles=1,
+        verify_limit=1,
+        crtsh_fn=lambda **kw: [],
+        urlscan_fn=lambda **kw: [],
+        mirrors_fn=lambda seeds: [],
+        verify_fn=fake_verify,
+    )
+    # 1 in run_auto_cycle + up to 2 drain passes = all 3 drained in 1 cycle.
+    assert verify_calls == 3
+    assert db.get_stats().get("discovered", 0) == 0
+    assert db.get_stats()["verified_positive"] == 3
