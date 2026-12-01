@@ -82,6 +82,7 @@ CREATE TABLE IF NOT EXISTS candidates (
     system_ips TEXT NOT NULL DEFAULT '[]',
     doh_ips TEXT NOT NULL DEFAULT '[]',
     latency_ms INTEGER,
+    mirror_checked INTEGER NOT NULL DEFAULT 0,
     batch_id TEXT REFERENCES batches(batch_id),
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
@@ -161,6 +162,14 @@ class Database:
     def init_schema(self) -> None:
         with self._connect() as conn:
             conn.executescript(_SCHEMA_SQL)
+            cols = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(candidates)").fetchall()
+            }
+            if "mirror_checked" not in cols:
+                conn.execute(
+                    "ALTER TABLE candidates ADD COLUMN mirror_checked INTEGER NOT NULL DEFAULT 0"
+                )
 
     def upsert_candidates(
         self, items: list[tuple[NormalizedURL, str, str | None]]
@@ -493,3 +502,117 @@ class Database:
                 "SELECT status, COUNT(*) AS cnt FROM candidates GROUP BY status"
             ).fetchall()
         return {row["status"]: int(row["cnt"]) for row in rows}
+
+    def list_unexpanded_positive_urls(self, limit: int = 10) -> list[str]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT submit_url FROM candidates
+                WHERE status = 'verified_positive' AND mirror_checked = 0 AND is_redirector = 0
+                ORDER BY confidence DESC, created_at ASC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+        return [str(row["submit_url"]) for row in rows]
+
+    def mark_mirror_checked(self, keys: list[str]) -> None:
+        if not keys:
+            return
+        now = _utc_now()
+        with self._connect() as conn:
+            placeholders = ",".join("?" for _ in keys)
+            conn.execute(
+                f"""
+                UPDATE candidates
+                SET mirror_checked = 1, updated_at = ?
+                WHERE canonical_key IN ({placeholders})
+                """,
+                (now, *keys),
+            )
+
+    def get_report_summary(self) -> dict[str, object]:
+        with self._connect() as conn:
+            status_rows = conn.execute(
+                "SELECT status, COUNT(*) AS cnt FROM candidates GROUP BY status"
+            ).fetchall()
+            cat_rows = conn.execute(
+                "SELECT COALESCE(category, 'unknown') AS cat, COUNT(*) AS cnt FROM candidates GROUP BY cat"
+            ).fetchall()
+            source_rows = conn.execute(
+                """
+                SELECT source,
+                       COUNT(*) AS total,
+                       SUM(CASE WHEN status IN ('verified_positive', 'claimed', 'submitted') THEN 1 ELSE 0 END) AS verified_positive,
+                       SUM(CASE WHEN status = 'submitted' THEN 1 ELSE 0 END) AS submitted
+                FROM candidates
+                GROUP BY source
+                ORDER BY total DESC
+                """
+            ).fetchall()
+            flags_row = conn.execute(
+                """
+                SELECT SUM(CASE WHEN isp_blocked = 1 THEN 1 ELSE 0 END) AS isp_blocked_count,
+                       SUM(CASE WHEN is_redirector = 1 THEN 1 ELSE 0 END) AS redirector_count
+                FROM candidates
+                """
+            ).fetchone()
+            lat_row = conn.execute(
+                """
+                SELECT MIN(latency_ms) AS min_ms,
+                       AVG(latency_ms) AS avg_ms,
+                       MAX(latency_ms) AS max_ms
+                FROM candidates
+                WHERE latency_ms IS NOT NULL
+                """
+            ).fetchone()
+            http_rows = conn.execute(
+                """
+                SELECT http_status, COUNT(*) AS cnt
+                FROM candidates
+                WHERE http_status IS NOT NULL
+                GROUP BY http_status
+                ORDER BY cnt DESC
+                LIMIT 10
+                """
+            ).fetchall()
+            tls_rows = conn.execute(
+                """
+                SELECT tls_issuer, COUNT(*) AS cnt
+                FROM candidates
+                WHERE tls_issuer IS NOT NULL AND tls_issuer != ''
+                GROUP BY tls_issuer
+                ORDER BY cnt DESC
+                LIMIT 5
+                """
+            ).fetchall()
+            batch_rows = conn.execute(
+                "SELECT status, COUNT(*) AS cnt FROM batches GROUP BY status"
+            ).fetchall()
+            scan_row = conn.execute("SELECT COUNT(*) AS cnt FROM scan_runs").fetchone()
+
+        return {
+            "by_status": {r["status"]: int(r["cnt"]) for r in status_rows},
+            "by_category": {r["cat"]: int(r["cnt"]) for r in cat_rows},
+            "by_source": {
+                r["source"]: {
+                    "total": int(r["total"]),
+                    "verified_positive": int(r["verified_positive"] or 0),
+                    "submitted": int(r["submitted"] or 0),
+                }
+                for r in source_rows
+            },
+            "isp_blocked_count": int((flags_row["isp_blocked_count"] or 0) if flags_row else 0),
+            "redirector_count": int((flags_row["redirector_count"] or 0) if flags_row else 0),
+            "http_status_counts": {str(r["http_status"]): int(r["cnt"]) for r in http_rows},
+            "top_tls_issuers": [
+                {"issuer": str(r["tls_issuer"]), "count": int(r["cnt"])} for r in tls_rows
+            ],
+            "latency_ms": {
+                "min": int(lat_row["min_ms"]) if lat_row and lat_row["min_ms"] is not None else None,
+                "avg": round(float(lat_row["avg_ms"]), 1) if lat_row and lat_row["avg_ms"] is not None else None,
+                "max": int(lat_row["max_ms"]) if lat_row and lat_row["max_ms"] is not None else None,
+            },
+            "batches_by_status": {r["status"]: int(r["cnt"]) for r in batch_rows},
+            "total_scan_runs": int(scan_row["cnt"] if scan_row else 0),
+        }

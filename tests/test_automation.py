@@ -1,0 +1,111 @@
+import threading
+from pathlib import Path
+
+import httpx
+
+from nol303.automation import (
+    format_report,
+    pick_rotating_slice,
+    run_auto_cycle,
+    run_auto_loop,
+)
+from nol303.config import Settings
+from nol303.discovery import DiscoveryItem
+from nol303.normalizer import normalize_url
+from nol303.storage import Database
+
+
+def test_pick_rotating_slice_wraps_cleanly():
+    items = ["a", "b", "c", "d", "e"]
+    s1, nxt = pick_rotating_slice(items, 0, 2)
+    assert s1 == ["a", "b"]
+    s2, nxt2 = pick_rotating_slice(items, nxt, 2)
+    assert s2 == ["c", "d"]
+    s3, nxt3 = pick_rotating_slice(items, nxt2, 2)
+    assert s3 == ["e", "a"]
+    assert nxt3 == 1
+
+
+def test_run_auto_cycle_isolates_source_errors_and_marks_mirror_seeds(tmp_path: Path):
+    db = Database(tmp_path / "auto.db")
+    db.init_schema()
+    seed = normalize_url("https://seedpos.example")
+    db.upsert_candidates([(seed, "manual", None)])
+    db.save_verification(
+        seed.canonical_key,
+        status="verified_positive",
+        category="judol",
+        confidence=0.95,
+        reason="ok",
+        isp_blocked=False,
+        is_redirector=False,
+        network_stage="ok",
+        http_status=200,
+        final_url=seed.submit_url,
+    )
+
+    seen_seeds: list[list[str]] = []
+
+    def failing_crtsh(**kwargs):
+        raise httpx.ReadTimeout("crt.sh timed out")
+
+    def fake_urlscan(queries=None, size=25):
+        return [DiscoveryItem("https://fresh-urlscan.example", "urlscan", queries[0] if queries else None)]
+
+    def fake_mirrors(seeds):
+        seen_seeds.append(seeds)
+        return [DiscoveryItem("https://mirror-found.example", "mirrors", seeds[0])]
+
+    def fake_verify(db_obj, settings, limit=100, use_ai=True):
+        return {"verified_positive": 2}
+
+    stats1 = run_auto_cycle(
+        db,
+        Settings(),
+        cycle_index=0,
+        crtsh_fn=failing_crtsh,
+        urlscan_fn=fake_urlscan,
+        mirrors_fn=fake_mirrors,
+        verify_fn=fake_verify,
+    )
+    assert len(stats1.errors) == 1
+    assert "crtsh" in stats1.errors[0]
+    assert stats1.inserted_by_source["urlscan"] == 1
+    assert stats1.inserted_by_source["mirrors"] == 1
+    assert stats1.verified_counts == {"verified_positive": 2}
+    assert seen_seeds == [["https://seedpos.example"]]
+
+    # Second cycle should not re-crawl the already checked seed.
+    run_auto_cycle(
+        db,
+        Settings(),
+        cycle_index=1,
+        crtsh_fn=lambda **kw: [],
+        urlscan_fn=lambda **kw: [],
+        mirrors_fn=fake_mirrors,
+        verify_fn=fake_verify,
+    )
+    assert len(seen_seeds) == 1
+
+
+def test_run_auto_loop_respects_max_cycles_and_formats_report(tmp_path: Path):
+    db = Database(tmp_path / "loop.db")
+    db.init_schema()
+    stop_event = threading.Event()
+    cycles = run_auto_loop(
+        db,
+        Settings(),
+        interval_sec=0.0,
+        max_cycles=2,
+        stop_event=stop_event,
+        crtsh_fn=lambda **kw: [DiscoveryItem("https://loop1.example", "crtsh", "gacor")],
+        urlscan_fn=lambda **kw: [],
+        mirrors_fn=lambda seeds: [],
+        verify_fn=lambda db_obj, settings, limit=100, use_ai=True: {},
+    )
+    assert len(cycles) == 2
+
+    report_md = format_report(db.get_report_summary())
+    assert "Laporan Nol303" in report_md
+    assert "crtsh" in report_md
+    assert "\u2014" not in report_md

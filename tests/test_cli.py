@@ -93,3 +93,29 @@ def test_cli_full_batch_cycle(tmp_path: Path, capsys):
     assert main(["--db", str(db_path), "release-batch", "does-not-exist"]) == 1
     with pytest.raises(SystemExit):
         main(["--db", str(db_path), "mark-batch", batch_id, "--status", "released"])
+
+
+def test_cli_report_and_auto_once(tmp_path: Path, capsys, monkeypatch: pytest.MonkeyPatch):
+    import nol303.cli as cli_mod
+
+    db_path = tmp_path / "auto_cli.db"
+    report_path = tmp_path / "report.md"
+
+    called = {}
+
+    def fake_loop(db, settings, **kwargs):
+        called["max_cycles"] = kwargs.get("max_cycles")
+        called["interval_sec"] = kwargs.get("interval_sec")
+        return []
+
+    monkeypatch.setattr(cli_mod, "run_auto_loop", fake_loop)
+    assert main(["--db", str(db_path), "auto", "--once", "--no-ai", "--interval", "60"]) == 0
+    assert called["max_cycles"] == 1
+    assert called["interval_sec"] == 60.0
+
+    assert main(["--db", str(db_path), "report", "--out", str(report_path)]) == 0
+    assert "Laporan Nol303" in report_path.read_text(encoding="utf-8")
+
+    assert main(["--db", str(db_path), "report", "--json"]) == 0
+    out_json = capsys.readouterr().out
+    assert '"total_scan_runs"' in out_json

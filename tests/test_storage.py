@@ -265,3 +265,54 @@ def test_mark_and_release_reject_invalid_status_transitions(tmp_path: Path):
     db.release_batch(b2.batch_id)
     with pytest.raises(ValueError):
         db.mark_batch(b2.batch_id, status="submitted")
+
+
+def test_unexpanded_mirror_seeds_and_report_summary(tmp_path: Path):
+    db = Database(tmp_path / "rep.db")
+    db.init_schema()
+    u1 = normalize_url("https://seed1.example")
+    u2 = normalize_url("https://seed2.example")
+    db.upsert_candidates([(u1, "crtsh", "slot"), (u2, "urlscan", "gacor")])
+    db.save_verification(
+        u1.canonical_key,
+        status="verified_positive",
+        category="judol",
+        confidence=0.95,
+        reason="ok",
+        isp_blocked=False,
+        is_redirector=False,
+        network_stage="ok",
+        http_status=200,
+        final_url=u1.submit_url,
+        tls_issuer="Let's Encrypt",
+        latency_ms=100,
+    )
+    db.save_verification(
+        u2.canonical_key,
+        status="false_positive",
+        category="benign",
+        confidence=0.2,
+        reason="news",
+        isp_blocked=True,
+        is_redirector=False,
+        network_stage="ok",
+        http_status=200,
+        final_url=u2.submit_url,
+        tls_issuer="DigiCert",
+        latency_ms=200,
+    )
+    db.record_scan_run("crtsh", 5, 1, "ok")
+
+    seeds = db.list_unexpanded_positive_urls(limit=5)
+    assert seeds == ["https://seed1.example"]
+    db.mark_mirror_checked([u1.canonical_key])
+    assert db.list_unexpanded_positive_urls(limit=5) == []
+
+    summary = db.get_report_summary()
+    assert summary["by_status"]["verified_positive"] == 1
+    assert summary["by_status"]["false_positive"] == 1
+    assert summary["by_source"]["crtsh"]["total"] == 1
+    assert summary["by_source"]["crtsh"]["verified_positive"] == 1
+    assert summary["isp_blocked_count"] == 1
+    assert summary["latency_ms"]["avg"] == 150.0
+    assert summary["total_scan_runs"] == 1

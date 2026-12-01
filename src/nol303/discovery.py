@@ -17,6 +17,10 @@ DEFAULT_CRTSH_KEYWORDS = [
     "gacor",
     "maxwin",
     "togel",
+    "toto",
+    "zeus",
+    "scatter",
+    "slot88",
     "judol",
     "pinjol",
 ]
@@ -27,6 +31,20 @@ DEFAULT_URLSCAN_QUERIES = [
     "page.title:togel",
     "page.title:slot",
     "page.title:pinjol",
+    'page.title:"link alternatif"',
+    'page.title:"slot gacor"',
+    "page.country:ID AND page.title:slot",
+    "page.domain:id AND page.title:gacor",
+    "page.domain:pages.dev AND page.title:slot",
+    'page.title:"pinjaman online"',
+]
+
+DEFAULT_SEARCH_QUERIES = [
+    'site:.ac.id "slot gacor"',
+    'site:.go.id "slot gacor"',
+    'site:.sch.id "slot gacor"',
+    'site:.or.id "togel"',
+    '"pinjaman online" "tanpa jaminan"',
 ]
 
 _IGNORED_EXTERNAL_HOSTS = PUBLIC_SHORTENERS | frozenset(

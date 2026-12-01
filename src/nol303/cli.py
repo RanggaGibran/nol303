@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import argparse
+import signal
 import sys
+import threading
 from pathlib import Path
 
 import uvicorn
 
+from nol303.automation import CycleStats, format_report, run_auto_loop
 from nol303.config import load_settings
 from nol303.discovery import (
     discover_crtsh,
@@ -65,6 +68,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_srv = sub.add_parser("serve", help="Run thin team batch claim server")
     p_srv.add_argument("--host", default="127.0.0.1")
     p_srv.add_argument("--port", type=int, default=8080)
+
+    p_auto = sub.add_parser("auto", help="Run automated discovery and verification loop")
+    p_auto.add_argument("--interval", type=float, default=300.0)
+    p_auto.add_argument("--crtsh-limit", type=int, default=40)
+    p_auto.add_argument("--urlscan-limit", type=int, default=25)
+    p_auto.add_argument("--mirror-limit", type=int, default=10)
+    p_auto.add_argument("--verify-limit", type=int, default=100)
+    p_auto.add_argument("--once", action="store_true")
+    p_auto.add_argument("--no-ai", action="store_true")
+
+    p_rep = sub.add_parser("report", help="Generate factual summary report from SQLite")
+    p_rep.add_argument("--json", action="store_true")
+    p_rep.add_argument("--out", type=Path, default=None)
 
     return parser
 
@@ -184,6 +200,53 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "serve":
         app = create_app(db_path)
         uvicorn.run(app, host=args.host, port=args.port)
+        return 0
+
+    if args.command == "auto":
+        db.init_schema()
+        stop_event = threading.Event()
+        prev_handler = signal.getsignal(signal.SIGTERM)
+
+        def _handle_sigterm(signum, frame):
+            stop_event.set()
+
+        signal.signal(signal.SIGTERM, _handle_sigterm)
+
+        def _print_cycle(cs: CycleStats) -> None:
+            print(
+                f"[cycle {cs.cycle}] inserted={cs.inserted_by_source} "
+                f"verified={cs.verified_counts} errors={len(cs.errors)}",
+                flush=True,
+            )
+            for err in cs.errors:
+                print(f"  warning: {err}", file=sys.stderr, flush=True)
+
+        try:
+            run_auto_loop(
+                db,
+                settings,
+                interval_sec=args.interval,
+                max_cycles=1 if args.once else None,
+                stop_event=stop_event,
+                on_cycle=_print_cycle,
+                crtsh_limit=args.crtsh_limit,
+                urlscan_limit=args.urlscan_limit,
+                mirror_limit=args.mirror_limit,
+                verify_limit=args.verify_limit,
+                use_ai=not args.no_ai,
+            )
+        except KeyboardInterrupt:
+            stop_event.set()
+        finally:
+            signal.signal(signal.SIGTERM, prev_handler)
+        return 0
+
+    if args.command == "report":
+        db.init_schema()
+        rendered = format_report(db.get_report_summary(), as_json=args.json)
+        if args.out is not None:
+            args.out.write_text(rendered, encoding="utf-8")
+        print(rendered, end="" if rendered.endswith("\n") else "\n")
         return 0
 
     return 1

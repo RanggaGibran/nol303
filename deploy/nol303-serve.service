@@ -1,0 +1,15 @@
+[Unit]
+Description=Nol303 batch queue web server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/nol303
+Environment=PYTHONUNBUFFERED=1
+ExecStart=%h/nol303/.venv/bin/nol303 serve --host 0.0.0.0 --port 8080
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,15 @@
+[Unit]
+Description=Nol303 automated OSINT discovery and probe loop
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/nol303
+Environment=PYTHONUNBUFFERED=1
+ExecStart=%h/nol303/.venv/bin/nol303 auto --interval 300 --verify-limit 100
+Restart=on-failure
+RestartSec=15
+
+[Install]
+WantedBy=default.target
