@@ -95,3 +95,17 @@ def normalize_url(raw_url: str) -> NormalizedURL:
         host=host,
         root_domain=extract_root_domain(host),
     )
+
+
+def urls_to_canonical_keys(raw_urls: list[str]) -> list[str]:
+    """Convert raw URLs or pre-canonical keys into normalized canonical_key strings."""
+    keys: list[str] = []
+    for raw in raw_urls:
+        cleaned = raw.strip()
+        if not cleaned:
+            continue
+        try:
+            keys.append(normalize_url(cleaned).canonical_key)
+        except InvalidURLError:
+            keys.append(cleaned.lower())
+    return keys
