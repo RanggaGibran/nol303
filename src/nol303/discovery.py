@@ -22,10 +22,11 @@ DEFAULT_CRTSH_KEYWORDS = [
 ]
 
 DEFAULT_URLSCAN_QUERIES = [
-    "domain:slot",
-    "domain:gacor",
-    "domain:togel",
     "page.title:gacor",
+    "page.title:maxwin",
+    "page.title:togel",
+    "page.title:slot",
+    "page.title:pinjol",
 ]
 
 _IGNORED_EXTERNAL_HOSTS = PUBLIC_SHORTENERS | frozenset(

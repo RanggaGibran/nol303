@@ -4,6 +4,7 @@ import httpx
 import pytest
 
 from nol303.discovery import (
+    DEFAULT_URLSCAN_QUERIES,
     DiscoveryItem,
     discover_crtsh,
     discover_search_api,
@@ -113,3 +114,10 @@ def test_ingest_items_records_scan_run_and_skips_invalid(tmp_path: Path):
     assert summary.invalid == 1
     assert summary.inserted == 1
     assert summary.duplicates == 1
+
+
+def test_default_urlscan_queries_avoid_broken_domain_or_leading_wildcards():
+    assert DEFAULT_URLSCAN_QUERIES
+    for q in DEFAULT_URLSCAN_QUERIES:
+        assert not q.startswith("domain:")
+        assert ":*" not in q
