@@ -1,5 +1,7 @@
 from pathlib import Path
 
+import pytest
+
 from nol303.cli import main
 from nol303.storage import Database
 
@@ -89,3 +91,5 @@ def test_cli_full_batch_cycle(tmp_path: Path, capsys):
     stats_out = capsys.readouterr().out
     assert "submitted: 1" in stats_out
     assert main(["--db", str(db_path), "release-batch", "does-not-exist"]) == 1
+    with pytest.raises(SystemExit):
+        main(["--db", str(db_path), "mark-batch", batch_id, "--status", "released"])

@@ -35,10 +35,14 @@ void test_normalizer_cases() {
         "https://contoh.id:443/slot",
         "https://user:pass@contoh.id/slot",
         "http://127.0.0.1/slot",
+        "http://www.127.0.0.1/slot",
+        "https://www.103.10.10.10/slot",
+        "http://example.123/slot",
         "http://103.10.10.10/slot",
         "http://[::1]/slot",
         "http://localhost/slot",
         "http://sub.localhost/slot",
+        "https://contoh.id/a\tb",
     };
     for (const auto& bad : invalid_urls) {
         auto res = nol303::normalize_url(bad);
@@ -56,6 +60,11 @@ void test_json_escape() {
     const std::string raw = "a\"b\\c\nd\re\tf";
     const std::string escaped = nol303::json_escape(raw);
     assert(escaped == "a\\\"b\\\\c\\nd\\re\\tf");
+
+    const std::string bad_utf8 = std::string("hi ") + '\xA9' + " end " + '\xE2' + '\x82';
+    const std::string safe = nol303::json_escape(bad_utf8);
+    assert(safe.find('\xA9') == std::string::npos);
+    assert(safe.find("\xEF\xBF\xBD") != std::string::npos);
 }
 
 void test_extract_doh_ips_from_json() {
@@ -133,6 +142,50 @@ void test_probe_against_real_local_http_server() {
     assert(json_line.find("\"http_status\":200") != std::string::npos);
 }
 
+void test_probe_rejects_non_http_redirect() {
+    int srv_fd = socket(AF_INET, SOCK_STREAM, 0);
+    assert(srv_fd >= 0);
+
+    int opt = 1;
+    setsockopt(srv_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    assert(bind(srv_fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+    assert(listen(srv_fd, 2) == 0);
+
+    socklen_t len = sizeof(addr);
+    assert(getsockname(srv_fd, reinterpret_cast<sockaddr*>(&addr), &len) == 0);
+    const int port = ntohs(addr.sin_port);
+
+    std::thread server_thread([srv_fd]() {
+        int cli_fd = accept(srv_fd, nullptr, nullptr);
+        if (cli_fd >= 0) {
+            char buf[1024]{};
+            ssize_t ignored_read = read(cli_fd, buf, sizeof(buf) - 1);
+            (void)ignored_read;
+            const std::string resp =
+                "HTTP/1.1 302 Found\r\nLocation: file:///etc/hosts\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            ssize_t ignored_write = write(cli_fd, resp.data(), resp.size());
+            (void)ignored_write;
+            close(cli_fd);
+        }
+        close(srv_fd);
+    });
+
+    nol303::ProbeConfig cfg;
+    cfg.allow_local = true;
+    cfg.timeout_sec = 5;
+    const auto results = nol303::probe_urls({"http://127.0.0.1:" + std::to_string(port) + "/"}, cfg);
+    server_thread.join();
+
+    assert(results.size() == 1);
+    assert(results[0].network_stage != "ok");
+    assert(results[0].body.empty());
+}
+
 }  // namespace
 
 int main() {
@@ -140,6 +193,7 @@ int main() {
     test_json_escape();
     test_extract_doh_ips_from_json();
     test_probe_against_real_local_http_server();
+    test_probe_rejects_non_http_redirect();
     std::cout << "All C++ probe tests passed.\n";
     return 0;
 }

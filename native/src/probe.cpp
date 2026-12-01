@@ -21,7 +21,9 @@ namespace {
 struct EasyContext {
     std::size_t index = 0;
     std::size_t max_bytes = 524288;
+    bool allow_local = false;
     bool truncated = false;
+    bool blocked_redirect = false;
     std::string body;
     std::vector<std::string> redirect_hops;
 };
@@ -64,6 +66,30 @@ std::string trim_header_value(std::string s) {
     return s.substr(start);
 }
 
+bool is_sinkhole_or_private_ipv4(const std::string& ip);
+std::string extract_host_relaxed(const std::string& url);
+
+bool is_disallowed_redirect_location(const std::string& loc) {
+    const std::size_t scheme_pos = loc.find("://");
+    if (scheme_pos != std::string::npos) {
+        std::string scheme = loc.substr(0, scheme_pos);
+        for (char& c : scheme) {
+            c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        }
+        if (scheme != "http" && scheme != "https") {
+            return true;
+        }
+        const std::string host = extract_host_relaxed(loc);
+        if (host == "localhost" || host.ends_with(".localhost") || host == "[::1]") {
+            return true;
+        }
+        if (is_sinkhole_or_private_ipv4(host)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 size_t header_cb(char* buffer, size_t size, size_t nitems, void* userdata) {
     auto* ctx = static_cast<EasyContext*>(userdata);
     const size_t total = size * nitems;
@@ -76,6 +102,10 @@ size_t header_cb(char* buffer, size_t size, size_t nitems, void* userdata) {
     if (lower.rfind("location:", 0) == 0) {
         std::string loc = trim_header_value(line.substr(9));
         if (!loc.empty()) {
+            if (!ctx->allow_local && is_disallowed_redirect_location(loc)) {
+                ctx->blocked_redirect = true;
+                return 0;
+            }
             ctx->redirect_hops.push_back(loc);
         }
     }
@@ -297,9 +327,104 @@ std::vector<std::string> resolve_doh_ipv4(const std::string& host, const std::st
     return extract_doh_ips_from_json(resp);
 }
 
+struct DohContext {
+    std::string host;
+    std::string resp;
+};
+
+std::unordered_map<std::string, std::vector<std::string>> resolve_doh_batch(
+    const std::vector<std::string>& hosts,
+    const std::string& doh_url,
+    long timeout_sec,
+    int concurrency) {
+    std::unordered_map<std::string, std::vector<std::string>> out;
+    if (hosts.empty() || doh_url.empty()) {
+        return out;
+    }
+
+    CURLM* multi = curl_multi_init();
+    if (multi == nullptr) {
+        return out;
+    }
+
+    const long clamped_timeout = std::min(5L, std::max(1L, timeout_sec));
+    const std::size_t max_active = static_cast<std::size_t>(std::max(1, concurrency));
+    std::size_t next_pos = 0;
+    std::unordered_map<CURL*, DohContext*> active;
+    struct curl_slist* headers = curl_slist_append(nullptr, "Accept: application/dns-json");
+
+    auto enqueue_more = [&]() {
+        while (active.size() < max_active && next_pos < hosts.size()) {
+            const std::string& host = hosts[next_pos++];
+            CURL* eh = curl_easy_init();
+            if (eh == nullptr) {
+                continue;
+            }
+            char* escaped = curl_easy_escape(eh, host.c_str(), static_cast<int>(host.size()));
+            std::string full_url = doh_url;
+            full_url += (doh_url.find('?') == std::string::npos) ? "?" : "&";
+            full_url += "name=";
+            full_url += (escaped != nullptr) ? escaped : host;
+            full_url += "&type=A";
+            if (escaped != nullptr) {
+                curl_free(escaped);
+            }
+            auto* ctx = new DohContext{host, ""};
+            curl_easy_setopt(eh, CURLOPT_URL, full_url.c_str());
+            curl_easy_setopt(eh, CURLOPT_HTTPHEADER, headers);
+            curl_easy_setopt(eh, CURLOPT_TIMEOUT, clamped_timeout);
+            curl_easy_setopt(eh, CURLOPT_CONNECTTIMEOUT, clamped_timeout);
+            curl_easy_setopt(eh, CURLOPT_NOSIGNAL, 1L);
+            curl_easy_setopt(eh, CURLOPT_WRITEFUNCTION, simple_write_cb);
+            curl_easy_setopt(eh, CURLOPT_WRITEDATA, &ctx->resp);
+            curl_multi_add_handle(multi, eh);
+            active.emplace(eh, ctx);
+        }
+    };
+
+    enqueue_more();
+    int still_running = 0;
+    while (!active.empty()) {
+        curl_multi_perform(multi, &still_running);
+        if (still_running > 0) {
+            curl_multi_poll(multi, nullptr, 0, 150, nullptr);
+        }
+        int msgs_left = 0;
+        CURLMsg* msg = nullptr;
+        while ((msg = curl_multi_info_read(multi, &msgs_left)) != nullptr) {
+            if (msg->msg == CURLMSG_DONE) {
+                CURL* eh = msg->easy_handle;
+                auto it = active.find(eh);
+                if (it != active.end()) {
+                    DohContext* ctx = it->second;
+                    long status = 0;
+                    curl_easy_getinfo(eh, CURLINFO_RESPONSE_CODE, &status);
+                    if (msg->data.result == CURLE_OK && status == 200) {
+                        out[ctx->host] = extract_doh_ips_from_json(ctx->resp);
+                    } else {
+                        out[ctx->host] = {};
+                    }
+                    curl_multi_remove_handle(multi, eh);
+                    curl_easy_cleanup(eh);
+                    delete ctx;
+                    active.erase(it);
+                }
+            }
+        }
+        enqueue_more();
+    }
+
+    curl_slist_free_all(headers);
+    curl_multi_cleanup(multi);
+    return out;
+}
+
 std::vector<ProbeResult> probe_urls(const std::vector<std::string>& urls, const ProbeConfig& config) {
     std::vector<ProbeResult> results(urls.size());
     std::vector<std::size_t> pending_indices;
+    std::vector<std::string> pending_hosts(urls.size());
+    std::unordered_map<std::string, std::vector<std::string>> sys_dns_cache;
+    std::vector<std::string> unique_hosts;
 
     for (std::size_t i = 0; i < urls.size(); ++i) {
         ProbeResult& r = results[i];
@@ -315,24 +440,42 @@ std::vector<ProbeResult> probe_urls(const std::vector<std::string>& urls, const 
             r.valid = true;
             r.canonical_key = norm.canonical_key;
             r.submit_url = norm.submit_url;
-            r.system_ips = resolve_system_ipv4(norm.host);
-            if (!config.doh_url.empty()) {
-                r.doh_ips = resolve_doh_ipv4(norm.host, config.doh_url);
-                r.isp_dns_mismatch = detect_isp_dns_mismatch(r.system_ips, r.doh_ips);
-            }
-            pending_indices.push_back(i);
+            pending_hosts[i] = norm.host;
         } else {
             r.valid = true;
             r.submit_url = urls[i];
             r.canonical_key = urls[i];
-            const std::string host = extract_host_relaxed(urls[i]);
-            r.system_ips = resolve_system_ipv4(host);
-            pending_indices.push_back(i);
+            pending_hosts[i] = extract_host_relaxed(urls[i]);
         }
+
+        const std::string& host = pending_hosts[i];
+        if (!host.empty() && sys_dns_cache.find(host) == sys_dns_cache.end()) {
+            sys_dns_cache[host] = resolve_system_ipv4(host);
+            unique_hosts.push_back(host);
+        }
+        pending_indices.push_back(i);
     }
 
     if (pending_indices.empty()) {
         return results;
+    }
+
+    std::unordered_map<std::string, std::vector<std::string>> doh_cache;
+    if (!config.doh_url.empty() && !config.allow_local) {
+        doh_cache = resolve_doh_batch(unique_hosts, config.doh_url, config.timeout_sec, config.concurrency);
+    }
+
+    for (std::size_t idx : pending_indices) {
+        const std::string& host = pending_hosts[idx];
+        auto sit = sys_dns_cache.find(host);
+        if (sit != sys_dns_cache.end()) {
+            results[idx].system_ips = sit->second;
+        }
+        auto dit = doh_cache.find(host);
+        if (dit != doh_cache.end()) {
+            results[idx].doh_ips = dit->second;
+            results[idx].isp_dns_mismatch = detect_isp_dns_mismatch(results[idx].system_ips, results[idx].doh_ips);
+        }
     }
 
     CURLM* multi = curl_multi_init();
@@ -344,6 +487,7 @@ std::vector<ProbeResult> probe_urls(const std::vector<std::string>& urls, const 
         return results;
     }
 
+    const long clamped_timeout = std::max(1L, config.timeout_sec);
     const std::size_t max_active = static_cast<std::size_t>(std::max(1, config.concurrency));
     std::size_t next_pos = 0;
     std::unordered_map<CURL*, EasyContext*> active;
@@ -360,12 +504,20 @@ std::vector<ProbeResult> probe_urls(const std::vector<std::string>& urls, const 
             auto* ctx = new EasyContext();
             ctx->index = idx;
             ctx->max_bytes = config.max_bytes;
+            ctx->allow_local = config.allow_local;
 
             curl_easy_setopt(eh, CURLOPT_URL, results[idx].submit_url.c_str());
             curl_easy_setopt(eh, CURLOPT_FOLLOWLOCATION, 1L);
             curl_easy_setopt(eh, CURLOPT_MAXREDIRS, config.max_redirects);
-            curl_easy_setopt(eh, CURLOPT_TIMEOUT, config.timeout_sec);
-            curl_easy_setopt(eh, CURLOPT_CONNECTTIMEOUT, std::min(5L, config.timeout_sec));
+            curl_easy_setopt(eh, CURLOPT_TIMEOUT, clamped_timeout);
+            curl_easy_setopt(eh, CURLOPT_CONNECTTIMEOUT, std::min(5L, clamped_timeout));
+#if LIBCURL_VERSION_NUM >= 0x075500
+            curl_easy_setopt(eh, CURLOPT_PROTOCOLS_STR, "http,https");
+            curl_easy_setopt(eh, CURLOPT_REDIR_PROTOCOLS_STR, "http,https");
+#else
+            curl_easy_setopt(eh, CURLOPT_PROTOCOLS, CURLPROTO_HTTP | CURLPROTO_HTTPS);
+            curl_easy_setopt(eh, CURLOPT_REDIR_PROTOCOLS, CURLPROTO_HTTP | CURLPROTO_HTTPS);
+#endif
             curl_easy_setopt(eh, CURLOPT_NOSIGNAL, 1L);
             curl_easy_setopt(eh, CURLOPT_CERTINFO, 1L);
             curl_easy_setopt(eh, CURLOPT_ACCEPT_ENCODING, "");
@@ -399,9 +551,14 @@ std::vector<ProbeResult> probe_urls(const std::vector<std::string>& urls, const 
                     ProbeResult& out = results[ctx->index];
                     const CURLcode rc = msg->data.result;
                     out.curl_code = static_cast<int>(rc);
-                    out.network_stage = map_curl_stage(rc, ctx->truncated);
-                    if (out.network_stage != "ok") {
-                        out.error = curl_easy_strerror(rc);
+                    if (ctx->blocked_redirect) {
+                        out.network_stage = "blocked_redirect";
+                        out.error = "disallowed redirect target";
+                    } else {
+                        out.network_stage = map_curl_stage(rc, ctx->truncated);
+                        if (out.network_stage != "ok") {
+                            out.error = curl_easy_strerror(rc);
+                        }
                     }
 
                     long http_code = 0;

@@ -66,15 +66,15 @@ _JUDOL_CORE = (
 
 _JUDOL_CTA = (
     "link alternatif",
-    "daftar",
-    "login",
     "deposit",
     "withdraw",
     "qris",
     "rtp live",
     "bonus new member",
     "tanpa potongan",
-    "livechat",
+    "daftar slot",
+    "daftar togel",
+    "login slot",
 )
 
 _PINJOL_TERMS = (
@@ -122,6 +122,10 @@ _EDITORIAL_NEGATIVES = (
     "republika",
     "melaporkan",
     "penindakan",
+    "fakultas hukum",
+    "judicial review",
+    "dokumentasi jaringan",
+    "voip",
 )
 
 _PARKED_NEGATIVES = (
@@ -214,16 +218,20 @@ def _strip_www(host: str) -> str:
     return clean[4:] if clean.startswith("www.") else clean
 
 
-def _count_terms(text: str, terms: tuple[str, ...]) -> list[str]:
+def _count_word_terms(text: str, terms: tuple[str, ...]) -> list[str]:
     found: list[str] = []
     for term in terms:
         if " " in term:
-            if term in text:
+            if re.search(rf"(?<![a-z0-9]){re.escape(term)}(?![a-z0-9])", text):
                 found.append(term)
         else:
-            if re.search(rf"(?<![a-z0-9]){re.escape(term)}(?![a-z0-9])", text) or term in text:
+            if re.search(rf"(?<![a-z0-9]){re.escape(term)}(?![a-z0-9])", text):
                 found.append(term)
     return found
+
+
+def _count_domain_terms(host: str, terms: tuple[str, ...]) -> list[str]:
+    return [term for term in terms if " " not in term and term in host]
 
 
 def is_isp_block_page(final_url: str, title: str, text: str) -> bool:
@@ -240,22 +248,25 @@ def score_page(
     url: str, title: str, meta_desc: str, body_text: str
 ) -> tuple[str, str, float, str]:
     """Compute Stage 1 classification from real extracted URL and HTML text signals."""
-    head_l = f"{url} {title} {meta_desc}".lower()
+    host_l = _strip_www(urlsplit(url).hostname or "")
+    path_l = urlsplit(url).path.lower()
+    head_l = f"{path_l} {title} {meta_desc}".lower()
     body_l = body_text.lower()
     combined_l = f"{head_l}\n{body_l}"
 
-    parked_hits = _count_terms(combined_l, _PARKED_NEGATIVES)
+    parked_hits = _count_word_terms(combined_l, _PARKED_NEGATIVES)
     if parked_hits:
         return ("false_positive", "benign", 0.15, f"parked/error markers: {', '.join(parked_hits[:3])}")
 
-    judol_head = _count_terms(head_l, _JUDOL_CORE)
-    judol_body = _count_terms(body_l, _JUDOL_CORE)
-    judol_cta = _count_terms(combined_l, _JUDOL_CTA)
-    pinjol_hits = _count_terms(combined_l, _PINJOL_TERMS)
-    scam_hits = _count_terms(combined_l, _SCAM_TERMS)
-    editorial_hits = _count_terms(combined_l, _EDITORIAL_NEGATIVES)
+    judol_host = _count_domain_terms(host_l, _JUDOL_CORE)
+    judol_head = _count_word_terms(head_l, _JUDOL_CORE)
+    judol_body = _count_word_terms(body_l, _JUDOL_CORE)
+    judol_cta = _count_word_terms(combined_l, _JUDOL_CTA)
+    pinjol_hits = _count_word_terms(combined_l, _PINJOL_TERMS) + _count_domain_terms(host_l, _PINJOL_TERMS)
+    scam_hits = _count_word_terms(combined_l, _SCAM_TERMS)
+    editorial_hits = _count_word_terms(combined_l, _EDITORIAL_NEGATIVES)
 
-    if len(editorial_hits) >= 2 and len(judol_cta) <= 1:
+    if len(editorial_hits) >= 2 and len(judol_cta) == 0:
         return (
             "false_positive",
             "benign",
@@ -263,12 +274,18 @@ def score_page(
             f"editorial/regulatory signals: {', '.join(editorial_hits[:3])}",
         )
 
-    judol_score = (len(set(judol_head)) * 2.0) + (len(set(judol_body)) * 1.0) + (len(set(judol_cta)) * 1.0)
+    distinct_judol = set(judol_host) | set(judol_head) | set(judol_body)
+    judol_score = (
+        (len(set(judol_host)) * 2.0)
+        + (len(set(judol_head)) * 2.0)
+        + (len(set(judol_body)) * 1.0)
+        + (len(set(judol_cta)) * 1.5)
+    )
     pinjol_score = len(set(pinjol_hits)) * 1.5
     scam_score = len(set(scam_hits)) * 1.5
 
     scores = {
-        "judol": (judol_score, sorted(set(judol_head) | set(judol_body) | set(judol_cta))),
+        "judol": (judol_score, sorted(distinct_judol | set(judol_cta))),
         "pinjol": (pinjol_score, sorted(set(pinjol_hits))),
         "scam": (scam_score, sorted(set(scam_hits))),
     }
@@ -280,9 +297,13 @@ def score_page(
     if editorial_hits:
         best_score -= len(editorial_hits) * 1.5
 
-    if best_cat == "judol" and best_score >= 6.0 and (len(judol_cta) >= 1 or len(judol_head) >= 2):
-        conf = min(0.98, 0.72 + (best_score - 6.0) * 0.03)
-        return ("verified_positive", "judol", round(conf, 3), f"judol signals: {', '.join(matched_terms[:5])}")
+    if best_cat == "judol":
+        if len(distinct_judol) == 1 and not judol_cta and not judol_host:
+            # Single isolated term (e.g. VoIP "RTP") without gambling context is insufficient.
+            return ("false_positive", "benign", 0.2, f"single isolated term: {', '.join(matched_terms)}")
+        if best_score >= 6.0 and (len(judol_cta) >= 1 or len(distinct_judol) >= 2):
+            conf = min(0.98, 0.72 + (best_score - 6.0) * 0.03)
+            return ("verified_positive", "judol", round(conf, 3), f"judol signals: {', '.join(matched_terms[:5])}")
 
     if best_cat in ("pinjol", "scam") and best_score >= 6.0:
         conf = min(0.95, 0.72 + (best_score - 6.0) * 0.03)
@@ -406,7 +427,8 @@ def run_probe_binary(
     proc = subprocess.run(
         cmd,
         input="\n".join(urls) + "\n",
-        text=True,
+        encoding="utf-8",
+        errors="replace",
         capture_output=True,
         check=False,
     )
@@ -459,7 +481,10 @@ def classify_telemetry(
         discovered_links.append(final_url)
 
     if telemetry.network_stage != "ok" or telemetry.http_status == 0:
-        strong_domain = bool(_count_terms(initial_host, _JUDOL_CORE) or _count_terms(initial_host, _PINJOL_TERMS))
+        strong_domain = bool(
+            _count_domain_terms(initial_host, _JUDOL_CORE)
+            or _count_domain_terms(initial_host, _PINJOL_TERMS)
+        )
         if isp_blocked and strong_domain:
             return VerificationOutcome(
                 status="needs_review",
@@ -511,6 +536,24 @@ def classify_telemetry(
             discovered_links=discovered_links,
         )
 
+    if block_page:
+        domain_hits = _count_domain_terms(initial_host, _JUDOL_CORE)
+        return VerificationOutcome(
+            status="verified_positive" if domain_hits else "needs_review",
+            category="judol" if domain_hits else "unknown",
+            confidence=0.75 if domain_hits else 0.4,
+            reason="redirected to Komdigi/ISP block page",
+            isp_blocked=True,
+            is_redirector=False,
+            network_stage=telemetry.network_stage,
+            http_status=telemetry.http_status,
+            final_url=final_url,
+            tls_issuer=telemetry.tls_issuer or None,
+            system_ips=telemetry.system_ips,
+            doh_ips=telemetry.doh_ips,
+            latency_ms=telemetry.latency_ms,
+        )
+
     is_redirector = host_changed and not block_page
 
     combined_l = f"{title}\n{body_text}".lower()
@@ -518,11 +561,13 @@ def classify_telemetry(
         m in combined_l for m in _BOT_CHALLENGE_MARKERS
     )
     if is_bot_challenge:
-        domain_hits = _count_terms(initial_host, _JUDOL_CORE) + _count_terms(initial_host, _PINJOL_TERMS)
+        judol_domain = _count_domain_terms(initial_host, _JUDOL_CORE)
+        pinjol_domain = _count_domain_terms(initial_host, _PINJOL_TERMS)
+        domain_hits = judol_domain + pinjol_domain
         if domain_hits:
             return VerificationOutcome(
                 status="needs_review",
-                category="judol" if _count_terms(initial_host, _JUDOL_CORE) else "pinjol",
+                category="judol" if judol_domain else "pinjol",
                 confidence=0.5,
                 reason=f"bot protection HTTP {telemetry.http_status} with domain signals: {', '.join(domain_hits[:3])}",
                 isp_blocked=isp_blocked,
@@ -560,24 +605,6 @@ def classify_telemetry(
             reason=f"http {telemetry.http_status}",
             isp_blocked=isp_blocked,
             is_redirector=is_redirector,
-            network_stage=telemetry.network_stage,
-            http_status=telemetry.http_status,
-            final_url=final_url,
-            tls_issuer=telemetry.tls_issuer or None,
-            system_ips=telemetry.system_ips,
-            doh_ips=telemetry.doh_ips,
-            latency_ms=telemetry.latency_ms,
-        )
-
-    if block_page:
-        domain_hits = _count_terms(initial_host, _JUDOL_CORE)
-        return VerificationOutcome(
-            status="verified_positive" if domain_hits else "needs_review",
-            category="judol" if domain_hits else "unknown",
-            confidence=0.75 if domain_hits else 0.4,
-            reason="redirected to Komdigi/ISP block page",
-            isp_blocked=True,
-            is_redirector=False,
             network_stage=telemetry.network_stage,
             http_status=telemetry.http_status,
             final_url=final_url,

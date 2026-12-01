@@ -294,31 +294,40 @@ class Database:
             clauses.append("is_redirector = 0")
 
         where_sql = " AND ".join(clauses)
-        # Fetch wider slice inside BEGIN IMMEDIATE so max_per_root filtering still fills batch.
-        scan_limit = max(clamped_size * 10, 200)
 
         with self._connect(isolation_level=None) as conn:
             conn.execute("BEGIN IMMEDIATE")
-            rows = conn.execute(
-                f"""
-                SELECT * FROM candidates
-                WHERE {where_sql}
-                ORDER BY confidence DESC, created_at ASC
-                LIMIT ?
-                """,
-                (*params, scan_limit),
-            ).fetchall()
+            if max_per_root > 0:
+                rows = conn.execute(
+                    f"""
+                    WITH ranked AS (
+                        SELECT *,
+                               ROW_NUMBER() OVER (
+                                   PARTITION BY root_domain
+                                   ORDER BY confidence DESC, created_at ASC
+                               ) AS rn
+                        FROM candidates
+                        WHERE {where_sql}
+                    )
+                    SELECT * FROM ranked
+                    WHERE rn <= ?
+                    ORDER BY confidence DESC, created_at ASC
+                    LIMIT ?
+                    """,
+                    (*params, max_per_root, clamped_size),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    f"""
+                    SELECT * FROM candidates
+                    WHERE {where_sql}
+                    ORDER BY confidence DESC, created_at ASC
+                    LIMIT ?
+                    """,
+                    (*params, clamped_size),
+                ).fetchall()
 
-            picked_keys: list[str] = []
-            root_counts: dict[str, int] = {}
-            for row in rows:
-                root = row["root_domain"]
-                if max_per_root > 0 and root_counts.get(root, 0) >= max_per_root:
-                    continue
-                picked_keys.append(row["canonical_key"])
-                root_counts[root] = root_counts.get(root, 0) + 1
-                if len(picked_keys) >= clamped_size:
-                    break
+            picked_keys = [row["canonical_key"] for row in rows]
 
             if not picked_keys:
                 conn.commit()
@@ -384,19 +393,24 @@ class Database:
         rejected_keys: list[str] | None = None,
         notes: str | None = None,
     ) -> None:
+        if status not in ("submitted", "partial"):
+            raise ValueError(f"Invalid mark status: {status}")
         now = _utc_now()
         dup_set = set(duplicate_keys or [])
         rej_set = set(rejected_keys or [])
 
         with self._connect(isolation_level=None) as conn:
             conn.execute("BEGIN IMMEDIATE")
-            exists = conn.execute(
-                "SELECT 1 FROM batches WHERE batch_id = ?",
+            row = conn.execute(
+                "SELECT status FROM batches WHERE batch_id = ?",
                 (batch_id,),
             ).fetchone()
-            if exists is None:
+            if row is None:
                 conn.rollback()
                 raise KeyError(f"Unknown batch: {batch_id}")
+            if row["status"] not in ("claimed", "partial", "submitted"):
+                conn.rollback()
+                raise ValueError(f"Cannot mark batch in status: {row['status']}")
 
             for key in dup_set:
                 conn.execute(
@@ -432,13 +446,16 @@ class Database:
         now = _utc_now()
         with self._connect(isolation_level=None) as conn:
             conn.execute("BEGIN IMMEDIATE")
-            exists = conn.execute(
-                "SELECT 1 FROM batches WHERE batch_id = ?",
+            row = conn.execute(
+                "SELECT status FROM batches WHERE batch_id = ?",
                 (batch_id,),
             ).fetchone()
-            if exists is None:
+            if row is None:
                 conn.rollback()
                 raise KeyError(f"Unknown batch: {batch_id}")
+            if row["status"] != "claimed":
+                conn.rollback()
+                raise ValueError(f"Cannot release batch in status: {row['status']}")
 
             cur = conn.execute(
                 """

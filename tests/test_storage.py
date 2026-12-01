@@ -194,3 +194,74 @@ def test_scan_runs_and_stats(tmp_path: Path):
     assert run_id > 0
     stats = db.get_stats()
     assert isinstance(stats, dict)
+
+
+def test_claim_batch_does_not_starve_other_domains_beyond_200_rows(tmp_path: Path):
+    db = Database(tmp_path / "starve.db")
+    db.init_schema()
+    spam_urls = [normalize_url(f"https://spam.ac.id/p{i}") for i in range(220)]
+    other_urls = [normalize_url(f"https://other{i}.xyz") for i in range(10)]
+    db.upsert_candidates([(u, "manual", None) for u in spam_urls + other_urls])
+    for u in spam_urls:
+        db.save_verification(
+            u.canonical_key,
+            status="verified_positive",
+            category="judol",
+            confidence=0.99,
+            reason="ok",
+            isp_blocked=False,
+            is_redirector=False,
+            network_stage="ok",
+            http_status=200,
+            final_url=u.submit_url,
+        )
+    for u in other_urls:
+        db.save_verification(
+            u.canonical_key,
+            status="verified_positive",
+            category="judol",
+            confidence=0.70,
+            reason="ok",
+            isp_blocked=False,
+            is_redirector=False,
+            network_stage="ok",
+            http_status=200,
+            final_url=u.submit_url,
+        )
+
+    batch = db.claim_batch("op1", size=20, max_per_root=2)
+    assert len(batch.items) == 12
+    assert sum(1 for i in batch.items if i.root_domain == "spam.ac.id") == 2
+
+
+def test_mark_and_release_reject_invalid_status_transitions(tmp_path: Path):
+    db = Database(tmp_path / "state.db")
+    db.init_schema()
+    urls = [normalize_url(f"https://st{i}.example") for i in range(2)]
+    db.upsert_candidates([(u, "manual", None) for u in urls])
+    for u in urls:
+        db.save_verification(
+            u.canonical_key,
+            status="verified_positive",
+            category="judol",
+            confidence=0.9,
+            reason="ok",
+            isp_blocked=False,
+            is_redirector=False,
+            network_stage="ok",
+            http_status=200,
+            final_url=u.submit_url,
+        )
+
+    b1 = db.claim_batch("op1", size=1)
+    with pytest.raises(ValueError):
+        db.mark_batch(b1.batch_id, status="released")
+
+    db.mark_batch(b1.batch_id, status="submitted")
+    with pytest.raises(ValueError):
+        db.release_batch(b1.batch_id)
+
+    b2 = db.claim_batch("op1", size=1)
+    db.release_batch(b2.batch_id)
+    with pytest.raises(ValueError):
+        db.mark_batch(b2.batch_id, status="submitted")

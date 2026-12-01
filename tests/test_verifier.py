@@ -211,3 +211,73 @@ def test_run_verification_upserts_redirect_target_into_db(tmp_path: Path):
     assert rec is not None
     assert rec.network_stage == "ok"
     assert rec.latency_ms == 42
+
+
+def test_score_page_rejects_editorial_news_with_navbar_and_substrings():
+    # Substring false positives: judicial, timeslot, rtp in technical doc + nav chrome
+    st1, _, _, _ = score_page(
+        "https://fh.kampus.ac.id/kajian-judicial-review",
+        "Kajian Judicial Review Mahasiswa Hukum",
+        "Fakultas Hukum Universitas",
+        "Daftar Login Livechat Menu Utama Diskusi judicial review peraturan perundang-undangan.",
+    )
+    assert st1 == "false_positive"
+
+    st2, _, _, _ = score_page(
+        "https://docs.telko.id/voip-rtp-timeslot",
+        "Konfigurasi RTP dan Timeslot pada VoIP",
+        "Dokumentasi jaringan",
+        "Penjelasan teknis alokasi timeslot dan protokol RTP pada jaringan VoIP.",
+    )
+    assert st2 == "false_positive"
+
+    # News portal article reporting Komdigi blocking gambling with Daftar/Login/Livechat nav
+    st3, _, _, _ = score_page(
+        "https://newsportal.id/komdigi-blokir-judi-slot-gacor",
+        "Komdigi Blokir Ribuan Situs Slot Gacor dan Togel",
+        "Siaran pers penindakan judi online oleh kementerian.",
+        "Daftar Login Livechat Redaksi melaporkan langkah aparat Komdigi memblokir situs judi slot gacor dan togel.",
+    )
+    assert st3 == "false_positive"
+
+
+def test_classify_403_komdigi_block_page_prioritizes_isp_block():
+    tel = _make_telemetry(
+        raw_url="https://komdigiblok.example",
+        canonical_key="komdigiblok.example",
+        submit_url="https://komdigiblok.example",
+        http_status=403,
+        redirect_hops=["https://lamanlabuh.aduankonten.id/"],
+        final_url="https://lamanlabuh.aduankonten.id/",
+        body="<html><title>Situs Diblokir Komdigi</title></html>",
+    )
+    out = classify_telemetry(tel, Settings(), use_ai=False)
+    assert out.isp_blocked is True
+    assert out.reason == "redirected to Komdigi/ISP block page"
+
+
+def test_run_probe_binary_handles_latin1_bytes_from_real_http_server():
+    class Latin1Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            body = b"<html><title>Test \xa9 2026</title><body>Daftar Login Slot Gacor Maxwin Deposit QRIS</body></html>"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=iso-8859-1")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format, *args):
+            return
+
+    server = HTTPServer(("127.0.0.1", 0), Latin1Handler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.handle_request, daemon=True)
+    thread.start()
+
+    settings = Settings(probe_bin=Path("native/build/nol303-probe"))
+    results = run_probe_binary([f"http://127.0.0.1:{port}/"], settings, allow_local=True)
+    server.server_close()
+
+    assert len(results) == 1
+    assert results[0].http_status == 200
+    assert "Test" in results[0].body

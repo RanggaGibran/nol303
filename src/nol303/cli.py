@@ -52,7 +52,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_mark = sub.add_parser("mark-batch", help="Mark batch outcome")
     p_mark.add_argument("batch_id")
-    p_mark.add_argument("--status", default="submitted")
+    p_mark.add_argument("--status", default="submitted", choices=["submitted", "partial"])
     p_mark.add_argument("--duplicate-url", action="append", default=[])
     p_mark.add_argument("--rejected-url", action="append", default=[])
     p_mark.add_argument("--notes", default=None)
@@ -157,7 +157,7 @@ def main(argv: list[str] | None = None) -> int:
                 rejected_keys=urls_to_canonical_keys(args.rejected_url),
                 notes=args.notes,
             )
-        except KeyError as exc:
+        except (KeyError, ValueError) as exc:
             print(str(exc), file=sys.stderr)
             return 1
         print(f"Batch {args.batch_id} marked {args.status}")
@@ -166,7 +166,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "release-batch":
         try:
             count = db.release_batch(args.batch_id)
-        except KeyError as exc:
+        except (KeyError, ValueError) as exc:
             print(str(exc), file=sys.stderr)
             return 1
         print(f"Released {count} candidates from batch {args.batch_id}")

@@ -62,6 +62,11 @@ def normalize_url(raw_url: str) -> NormalizedURL:
     host = authority.lower()
     if any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in host):
         raise InvalidURLError("invalid host character")
+    if host.startswith("www."):
+        host = host[4:]
+
+    if not host or host.startswith(".") or host.endswith(".") or "." not in host:
+        raise InvalidURLError("invalid domain")
     if host == "localhost" or host.endswith(".localhost"):
         raise InvalidURLError("localhost not allowed")
 
@@ -72,16 +77,16 @@ def normalize_url(raw_url: str) -> NormalizedURL:
     else:
         raise InvalidURLError("ip address not allowed")
 
-    if host.startswith("www."):
-        host = host[4:]
+    tld = host.rsplit(".", 1)[-1]
+    if tld.isdigit():
+        raise InvalidURLError("numeric tld not allowed")
 
-    if not host or host.startswith(".") or host.endswith(".") or "." not in host:
-        raise InvalidURLError("invalid domain")
-
-    parsed = urlsplit(f"{scheme}://{host}{rest[delim:]}")
-    path = parsed.path.rstrip("/")
-    if any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in path):
+    raw_suffix = rest[delim:]
+    if any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in raw_suffix):
         raise InvalidURLError("invalid path character")
+
+    parsed = urlsplit(f"{scheme}://{host}{raw_suffix}")
+    path = parsed.path.rstrip("/")
 
     canonical_key = f"{host}{path}"
     submit_url = f"{scheme}://{host}{path}"
@@ -107,5 +112,15 @@ def urls_to_canonical_keys(raw_urls: list[str]) -> list[str]:
         try:
             keys.append(normalize_url(cleaned).canonical_key)
         except InvalidURLError:
-            keys.append(cleaned.lower())
+            if "://" not in cleaned:
+                try:
+                    keys.append(normalize_url(f"https://{cleaned}").canonical_key)
+                    continue
+                except InvalidURLError:
+                    pass
+            host_part, sep, path_part = cleaned.partition("/")
+            host_clean = host_part.lower()
+            if host_clean.startswith("www."):
+                host_clean = host_clean[4:]
+            keys.append(f"{host_clean}{sep}{path_part.rstrip('/')}")
     return keys

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Literal
 
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import HTMLResponse
@@ -20,7 +21,7 @@ class ClaimRequest(BaseModel):
 
 
 class MarkRequest(BaseModel):
-    status: str = "submitted"
+    status: Literal["submitted", "partial"] = "submitted"
     duplicate_urls: list[str] = Field(default_factory=list)
     rejected_urls: list[str] = Field(default_factory=list)
     notes: str | None = None
@@ -204,6 +205,8 @@ def create_app(db_path: Path) -> FastAPI:
             )
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         return {"batch_id": batch_id, "status": req.status}
 
     @app.post("/api/batches/{batch_id}/release")
@@ -212,6 +215,8 @@ def create_app(db_path: Path) -> FastAPI:
             released = db.release_batch(batch_id)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         return {"batch_id": batch_id, "released": released}
 
     return app

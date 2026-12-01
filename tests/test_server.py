@@ -59,3 +59,5 @@ def test_server_claim_mark_release_and_404(tmp_path: Path):
 
     assert client.post("/api/batches/missing/mark", json={"status": "submitted"}).status_code == 404
     assert client.post("/api/batches/missing/release").status_code == 404
+    assert client.post(f"/api/batches/{data['batch_id']}/mark", json={"status": "released"}).status_code == 422
+    assert client.post(f"/api/batches/{data['batch_id']}/release").status_code == 409
