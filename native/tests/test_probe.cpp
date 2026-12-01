@@ -65,6 +65,10 @@ void test_json_escape() {
     const std::string safe = nol303::json_escape(bad_utf8);
     assert(safe.find('\xA9') == std::string::npos);
     assert(safe.find("\xEF\xBF\xBD") != std::string::npos);
+
+    const std::string uni_lines = "a\xC2\x85" "b\xE2\x80\xA8" "c\xE2\x80\xA9" "d";
+    const std::string esc_lines = nol303::json_escape(uni_lines);
+    assert(esc_lines == "a\\u0085b\\u2028c\\u2029d");
 }
 
 void test_extract_doh_ips_from_json() {

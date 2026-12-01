@@ -596,6 +596,22 @@ std::vector<ProbeResult> probe_urls(const std::vector<std::string>& urls, const 
                         }
                     }
 
+                    char* content_type = nullptr;
+                    if (curl_easy_getinfo(eh, CURLINFO_CONTENT_TYPE, &content_type) == CURLE_OK && content_type != nullptr) {
+                        std::string ct(content_type);
+                        for (char& c : ct) {
+                            c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                        }
+                        if (ct.rfind("image/", 0) == 0 || ct.rfind("video/", 0) == 0 ||
+                            ct.rfind("audio/", 0) == 0 || ct.rfind("font/", 0) == 0 ||
+                            ct.find("application/octet-stream") != std::string::npos ||
+                            ct.find("application/zip") != std::string::npos ||
+                            ct.find("application/pdf") != std::string::npos ||
+                            ct.find("android.package-archive") != std::string::npos) {
+                            ctx->body.clear();
+                        }
+                    }
+
                     out.redirect_hops = std::move(ctx->redirect_hops);
                     out.body = std::move(ctx->body);
 

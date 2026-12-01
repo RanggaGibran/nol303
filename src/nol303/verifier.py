@@ -436,10 +436,14 @@ def run_probe_binary(
         raise RuntimeError(f"nol303-probe failed ({proc.returncode}): {proc.stderr.strip()}")
 
     results: list[ProbeTelemetry] = []
-    for line in proc.stdout.splitlines():
-        if not line.strip():
+    for line in proc.stdout.split("\n"):
+        stripped = line.rstrip("\r")
+        if not stripped.strip():
             continue
-        results.append(ProbeTelemetry.from_dict(json.loads(line)))
+        try:
+            results.append(ProbeTelemetry.from_dict(json.loads(stripped)))
+        except json.JSONDecodeError:
+            continue
     return results
 
 

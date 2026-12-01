@@ -71,7 +71,7 @@ def run_auto_cycle(
     run_search = search_fn or discover_search_api
     run_verify = verify_fn or run_verification
 
-    crt_kws, _ = pick_rotating_slice(DEFAULT_CRTSH_KEYWORDS, cycle_index * 2, 2)
+    crt_kws, _ = pick_rotating_slice(DEFAULT_CRTSH_KEYWORDS, cycle_index, 1)
     try:
         crt_items = run_crtsh(keywords=crt_kws, limit_per_keyword=crtsh_limit)
         crt_summary = ingest_items(db, crt_items, source_label="crtsh")

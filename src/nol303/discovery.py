@@ -126,7 +126,7 @@ def discover_crtsh(
     keywords: list[str] | None = None,
     client: httpx.Client | None = None,
     limit_per_keyword: int = 100,
-    timeout: float = 20.0,
+    timeout: float = 35.0,
 ) -> list[DiscoveryItem]:
     """Query Certificate Transparency logs via crt.sh for matching domain names."""
     kw_list = keywords or DEFAULT_CRTSH_KEYWORDS

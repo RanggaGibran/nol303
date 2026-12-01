@@ -215,7 +215,16 @@ std::string json_escape(const std::string& value) {
             }
         }
 
-        if (seq_len > 0) {
+        if (seq_len == 2 && ch == 0xC2 && static_cast<unsigned char>(value[i + 1]) == 0x85) {
+            out += "\\u0085";
+            i += 2;
+        } else if (seq_len == 3 && ch == 0xE2 &&
+                   static_cast<unsigned char>(value[i + 1]) == 0x80 &&
+                   (static_cast<unsigned char>(value[i + 2]) == 0xA8 ||
+                    static_cast<unsigned char>(value[i + 2]) == 0xA9)) {
+            out += (static_cast<unsigned char>(value[i + 2]) == 0xA8) ? "\\u2028" : "\\u2029";
+            i += 3;
+        } else if (seq_len > 0) {
             out.append(value, i, seq_len);
             i += seq_len;
         } else {

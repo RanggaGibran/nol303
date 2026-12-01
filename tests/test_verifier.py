@@ -281,3 +281,30 @@ def test_run_probe_binary_handles_latin1_bytes_from_real_http_server():
     assert len(results) == 1
     assert results[0].http_status == 200
     assert "Test" in results[0].body
+
+
+def test_run_probe_binary_handles_unicode_line_separators():
+    class SepHandler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            body = "<html><title>Test\u0085Line\u2028Sep\u2029End</title><body>Slot Gacor Maxwin Deposit QRIS</body></html>".encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format, *args):
+            return
+
+    server = HTTPServer(("127.0.0.1", 0), SepHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.handle_request, daemon=True)
+    thread.start()
+
+    settings = Settings(probe_bin=Path("native/build/nol303-probe"))
+    results = run_probe_binary([f"http://127.0.0.1:{port}/"], settings, allow_local=True)
+    server.server_close()
+
+    assert len(results) == 1
+    assert results[0].http_status == 200
+    assert "Test" in results[0].body
