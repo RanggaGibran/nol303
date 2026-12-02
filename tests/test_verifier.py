@@ -347,7 +347,7 @@ def test_score_page_rejects_static_asset_paths_and_non_indonesian_casino_blogs()
         "https://patek99.asia/",
         "PATEK99 | Trusted Online Casino Malaysia | Free Credit",
         "Log Masuk Dapatkan 688MYR",
-        "Log Masuk slot casino baccarat pragmatic deposit rtp kebajikan sukan.",
+        "Log Masuk slot casino baccarat pragmatic deposit rtp daftar kebajikan sukan.",
     )
     assert st_my == "false_positive"
 

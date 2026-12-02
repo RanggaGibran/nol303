@@ -217,22 +217,25 @@ _JUDOL_ID_MARKERS = (
     "indo",
 )
 
-_FOREIGN_GAMBLING_NEGATIVES = (
+_STRONG_FOREIGN_GAMBLING_MARKERS = (
     "non-gamstop",
     "non gamstop",
     "gamstop",
     "casino en ligne",
     "casino sans kyc",
-    "casinos online",
-    "best uk casinos",
-    "uk casinos",
-    "betting sites",
-    "sports betting",
-    "gambling commission",
-    "begambleaware",
-    "gamcare",
     "online casino malaysia",
     "casino malaysia",
+    "gamcare",
+    "begambleaware",
+    "uk casinos",
+    "gambling commission",
+)
+
+_FOREIGN_GAMBLING_NEGATIVES = _STRONG_FOREIGN_GAMBLING_MARKERS + (
+    "casinos online",
+    "best uk casinos",
+    "betting sites",
+    "sports betting",
     "malaysia",
     "log masuk",
     "myr",
@@ -366,6 +369,14 @@ def score_page(
 
     id_markers = _count_word_terms(combined_l, _JUDOL_ID_MARKERS) + _count_domain_terms(host_l, _JUDOL_ID_MARKERS)
     has_id_context = host_l.endswith(".id") or bool(id_markers)
+    strong_foreign = _count_word_terms(combined_l, _STRONG_FOREIGN_GAMBLING_MARKERS)
+    if strong_foreign and not host_l.endswith(".id"):
+        return (
+            "false_positive",
+            "benign",
+            0.15,
+            f"foreign gambling content: {', '.join(strong_foreign[:3])}",
+        )
     foreign_hits = _count_word_terms(combined_l, _FOREIGN_GAMBLING_NEGATIVES)
     if foreign_hits and not has_id_context:
         return (
