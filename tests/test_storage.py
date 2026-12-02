@@ -66,8 +66,8 @@ def test_claim_batch_respects_max_per_root_and_no_overlap(tmp_path: Path):
             final_url=u.submit_url,
         )
 
-    b1 = db.claim_batch("op1", size=5, max_per_root=2)
-    b2 = db.claim_batch("op2", size=5, max_per_root=2)
+    b1 = db.claim_batch("op1", size=5, max_per_root=2, max_per_host=0)
+    b2 = db.claim_batch("op2", size=5, max_per_root=2, max_per_host=0)
 
     keys1 = {item.canonical_key for item in b1.items}
     keys2 = {item.canonical_key for item in b2.items}
@@ -229,7 +229,7 @@ def test_claim_batch_does_not_starve_other_domains_beyond_200_rows(tmp_path: Pat
             final_url=u.submit_url,
         )
 
-    batch = db.claim_batch("op1", size=20, max_per_root=2)
+    batch = db.claim_batch("op1", size=20, max_per_root=2, max_per_host=0)
     assert len(batch.items) == 12
     assert sum(1 for i in batch.items if i.root_domain == "spam.ac.id") == 2
 
@@ -347,3 +347,42 @@ def test_release_expired_batches_active_listing_and_ready_counts(tmp_path: Path)
     assert len(active) == 1
     assert active[0]["batch_id"] == b_fresh.batch_id
     assert active[0]["urls"] == ["https://clean1.example"]
+
+
+def test_claim_batch_deduplicates_by_host_prefers_root_and_skips_held_hosts(tmp_path: Path):
+    db = Database(tmp_path / "host_dedup.db")
+    db.init_schema()
+    urls = [
+        (normalize_url("https://air1.mewah89.store"), 0.95),
+        (normalize_url("https://air1.mewah89.store/register"), 0.99),
+        (normalize_url("https://air2.mewah89.store"), 0.96),
+        (normalize_url("https://hptoto146.com"), 0.97),
+        (normalize_url("https://hptoto146.com/promotion"), 0.99),
+    ]
+    db.upsert_candidates([(u, "urlscan", None) for u, _ in urls])
+    for u, conf in urls:
+        db.save_verification(
+            u.canonical_key,
+            status="verified_positive",
+            category="judol",
+            confidence=conf,
+            reason="judol",
+            isp_blocked=False,
+            is_redirector=False,
+            network_stage="ok",
+            http_status=200,
+            final_url=u.submit_url,
+        )
+
+    b1 = db.claim_batch("solo", size=20, max_per_root=2)
+    claimed_urls = [i.submit_url for i in b1.items]
+    assert set(claimed_urls) == {
+        "https://air1.mewah89.store",
+        "https://air2.mewah89.store",
+        "https://hptoto146.com",
+    }
+
+    # Releasing restores hosts to queue; marking submitted permanently blocks remaining host paths.
+    db.mark_batch(b1.batch_id, status="submitted")
+    b2 = db.claim_batch("solo", size=20, max_per_root=2)
+    assert b2.items == []

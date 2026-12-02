@@ -121,3 +121,29 @@ def test_default_urlscan_queries_avoid_broken_domain_or_leading_wildcards():
     for q in DEFAULT_URLSCAN_QUERIES:
         assert not q.startswith("domain:")
         assert ":*" not in q
+
+
+def test_discover_urlscan_and_expand_mirrors_skip_static_assets_and_sitemaps():
+    payload = {
+        "results": [
+            {"page": {"url": "https://togel88.example/daftar"}},
+            {"page": {"url": "https://togel88.example/banner.webp"}},
+            {"page": {"url": "https://togel88.example/sitemap"}},
+            {"page": {"url": "https://togel88.example/sitemap.xml"}},
+        ]
+    }
+    with httpx.Client(transport=httpx.MockTransport(lambda req: httpx.Response(200, json=payload))) as client:
+        us_items = discover_urlscan(["page.title:togel"], client=client)
+    assert [i.raw_url for i in us_items] == ["https://togel88.example/daftar"]
+
+    html = """
+    <html><body>
+      <a href="https://mirror1.example/login">Mirror</a>
+      <a href="https://mirror1.example/logo.webp">Img</a>
+      <a href="https://mirror1.example/app.css">CSS</a>
+      <a href="https://mirror1.example/sitemap">Sitemap</a>
+    </body></html>
+    """
+    with httpx.Client(transport=httpx.MockTransport(lambda req: httpx.Response(200, text=html))) as client:
+        m_items = expand_mirrors(["https://utama.example"], client=client)
+    assert [i.raw_url for i in m_items] == ["https://mirror1.example/login"]

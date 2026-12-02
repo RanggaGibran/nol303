@@ -19,6 +19,7 @@ class ClaimRequest(BaseModel):
     size: int = Field(default=20, ge=1, le=20)
     category: str = "all"
     max_per_root: int = Field(default=2, ge=0, le=20)
+    max_per_host: int = Field(default=1, ge=0, le=20)
     include_isp_blocked: bool = False
     include_redirectors: bool = False
 
@@ -60,7 +61,7 @@ _INDEX_HTML = """<!doctype html>
 </head>
 <body>
   <h1>Tim Nol303 - Antrean Batch</h1>
-  <p class="muted">Pencarian otomatis terus berjalan di latar belakang. Ambil maksimal 20 URL per kiriman tanpa bentrok.</p>
+  <p class="muted">Pencarian otomatis terus berjalan di latar belakang. Unik 1 link per host, maksimal 20 URL per kiriman.</p>
 
   <div class="card">
     <div class="row">
@@ -136,7 +137,7 @@ _INDEX_HTML = """<!doctype html>
 
     async function loadStats() {
       const s = await apiJson("/api/stats");
-      document.getElementById("sClean").textContent = s.ready_clean || 0;
+      document.getElementById("sClean").textContent = s.ready_clean_hosts ?? s.ready_clean ?? 0;
       document.getElementById("sDisc").textContent = s.discovered || 0;
       document.getElementById("sClaimed").textContent = s.claimed || 0;
       document.getElementById("sIsp").textContent = s.ready_isp_blocked || 0;
@@ -370,6 +371,7 @@ def create_app(
             size=req.size,
             category=req.category,
             max_per_root=req.max_per_root,
+            max_per_host=req.max_per_host,
             include_isp_blocked=req.include_isp_blocked,
             include_redirectors=req.include_redirectors,
         )

@@ -89,3 +89,33 @@ def test_server_active_batches_ready_stats_and_scan_now(tmp_path: Path):
     assert scan_resp.status_code == 200
     assert scan_resp.json()["status"] == "ok"
     assert client.get("/api/stats").json()["ready_clean"] == 1
+
+
+def test_server_claim_deduplicates_same_host_across_batches(tmp_path: Path):
+    db_path = tmp_path / "srv_host.db"
+    db = Database(db_path)
+    db.init_schema()
+    u_root = normalize_url("https://samehost.example")
+    u_reg = normalize_url("https://samehost.example/register")
+    u_sub = normalize_url("https://sub.samehost.example")
+    db.upsert_candidates([(u_root, "manual", None), (u_reg, "manual", None), (u_sub, "manual", None)])
+    for u, conf in [(u_root, 0.90), (u_reg, 0.99), (u_sub, 0.95)]:
+        db.save_verification(
+            u.canonical_key,
+            status="verified_positive",
+            category="judol",
+            confidence=conf,
+            reason="ok",
+            isp_blocked=False,
+            is_redirector=False,
+            network_stage="ok",
+            http_status=200,
+            final_url=u.submit_url,
+        )
+
+    client = TestClient(create_app(db_path))
+    b1 = client.post("/api/batches/claim", json={"claimed_by": "solo", "size": 20}).json()
+    assert set(b1["urls"]) == {"https://samehost.example", "https://sub.samehost.example"}
+
+    b2 = client.post("/api/batches/claim", json={"claimed_by": "solo", "size": 20}).json()
+    assert b2["urls"] == []

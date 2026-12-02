@@ -145,6 +145,92 @@ _BOT_CHALLENGE_MARKERS = (
     "attention required! | cloudflare",
 )
 
+_NON_PAGE_EXTENSIONS = (
+    ".webp",
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".gif",
+    ".svg",
+    ".ico",
+    ".bmp",
+    ".avif",
+    ".css",
+    ".js",
+    ".mjs",
+    ".map",
+    ".woff",
+    ".woff2",
+    ".ttf",
+    ".eot",
+    ".mp4",
+    ".mp3",
+    ".webm",
+    ".wav",
+    ".avi",
+    ".pdf",
+    ".zip",
+    ".rar",
+    ".gz",
+    ".xml",
+    ".txt",
+    ".json",
+)
+
+_NON_PAGE_PATHS = frozenset(
+    {
+        "/sitemap",
+        "/sitemap_index",
+        "/robots.txt",
+        "/ads.txt",
+        "/feed",
+    }
+)
+
+_JUDOL_ID_MARKERS = (
+    "gacor",
+    "maxwin",
+    "togel",
+    "toto",
+    "bandar",
+    "judi",
+    "judol",
+    "qris",
+    "pulsa",
+    "idr",
+    "rupiah",
+    "daftar",
+    "situs",
+    "masuk",
+    "resmi",
+    "link alternatif",
+    "rtp live",
+    "bonus new member",
+    "tanpa potongan",
+    "daftar slot",
+    "daftar togel",
+    "login slot",
+    "minimal deposit",
+    "deposit dana",
+    "indonesia",
+    "indo",
+)
+
+_FOREIGN_GAMBLING_NEGATIVES = (
+    "non-gamstop",
+    "non gamstop",
+    "gamstop",
+    "casino en ligne",
+    "casino sans kyc",
+    "casinos online",
+    "best uk casinos",
+    "uk casinos",
+    "betting sites",
+    "sports betting",
+    "gambling commission",
+    "begambleaware",
+)
+
 
 @dataclass(frozen=True)
 class ProbeTelemetry:
@@ -234,6 +320,16 @@ def _count_domain_terms(host: str, terms: tuple[str, ...]) -> list[str]:
     return [term for term in terms if " " not in term and term in host]
 
 
+def is_non_page_asset_url(url: str) -> bool:
+    """Return True if URL points to a static file asset or utility path instead of a web page."""
+    path_l = urlsplit(url).path.lower().rstrip("/")
+    if not path_l:
+        return False
+    if path_l in _NON_PAGE_PATHS:
+        return True
+    return any(path_l.endswith(ext) for ext in _NON_PAGE_EXTENSIONS)
+
+
 def is_isp_block_page(final_url: str, title: str, text: str) -> bool:
     """Return True if destination URL or text matches Indonesian ISP/Komdigi block pages."""
     host = urlsplit(final_url).hostname or ""
@@ -248,6 +344,9 @@ def score_page(
     url: str, title: str, meta_desc: str, body_text: str
 ) -> tuple[str, str, float, str]:
     """Compute Stage 1 classification from real extracted URL and HTML text signals."""
+    if is_non_page_asset_url(url):
+        return ("false_positive", "benign", 0.1, "non-page asset or utility path")
+
     host_l = _strip_www(urlsplit(url).hostname or "")
     path_l = urlsplit(url).path.lower()
     head_l = f"{path_l} {title} {meta_desc}".lower()
@@ -257,6 +356,17 @@ def score_page(
     parked_hits = _count_word_terms(combined_l, _PARKED_NEGATIVES)
     if parked_hits:
         return ("false_positive", "benign", 0.15, f"parked/error markers: {', '.join(parked_hits[:3])}")
+
+    id_markers = _count_word_terms(combined_l, _JUDOL_ID_MARKERS) + _count_domain_terms(host_l, _JUDOL_ID_MARKERS)
+    has_id_context = host_l.endswith(".id") or bool(id_markers)
+    foreign_hits = _count_word_terms(combined_l, _FOREIGN_GAMBLING_NEGATIVES)
+    if foreign_hits and not has_id_context:
+        return (
+            "false_positive",
+            "benign",
+            0.15,
+            f"foreign gambling content: {', '.join(foreign_hits[:3])}",
+        )
 
     judol_host = _count_domain_terms(host_l, _JUDOL_CORE)
     judol_head = _count_word_terms(head_l, _JUDOL_CORE)
@@ -302,6 +412,8 @@ def score_page(
             # Single isolated term (e.g. VoIP "RTP") without gambling context is insufficient.
             return ("false_positive", "benign", 0.2, f"single isolated term: {', '.join(matched_terms)}")
         if best_score >= 6.0 and (len(judol_cta) >= 1 or len(distinct_judol) >= 2):
+            if not has_id_context:
+                return ("false_positive", "benign", 0.2, f"non-Indonesian gambling signals: {', '.join(matched_terms[:4])}")
             conf = min(0.98, 0.72 + (best_score - 6.0) * 0.03)
             return ("verified_positive", "judol", round(conf, 3), f"judol signals: {', '.join(matched_terms[:5])}")
 
@@ -339,7 +451,7 @@ def _extract_html_parts(base_url: str, html: str) -> tuple[str, str, str, list[s
         if parts.scheme not in ("http", "https") or not parts.hostname:
             continue
         target_host = _strip_www(parts.hostname)
-        if target_host == base_host or target_host in PUBLIC_SHORTENERS:
+        if target_host == base_host or target_host in PUBLIC_SHORTENERS or is_non_page_asset_url(abs_url):
             continue
         anchor_l = a.get_text(" ", strip=True).lower()
         if any(k in anchor_l for k in ("alternatif", "daftar", "login", "mirror", "slot", "togel")):
@@ -695,6 +807,8 @@ def run_verification(
 
         new_items = []
         for link in out.discovered_links:
+            if is_non_page_asset_url(link):
+                continue
             try:
                 norm = normalize_url(link)
             except InvalidURLError:

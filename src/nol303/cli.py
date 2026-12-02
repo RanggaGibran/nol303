@@ -49,6 +49,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_exp.add_argument("--by", default="solo")
     p_exp.add_argument("--category", default="all")
     p_exp.add_argument("--max-per-root", type=int, default=2)
+    p_exp.add_argument("--max-per-host", type=int, default=1)
     p_exp.add_argument("--include-isp-blocked", action="store_true")
     p_exp.add_argument("--include-redirectors", action="store_true")
     p_exp.add_argument("--out", type=Path, default=None)
@@ -150,6 +151,7 @@ def main(argv: list[str] | None = None) -> int:
             size=args.size,
             category=args.category,
             max_per_root=args.max_per_root,
+            max_per_host=args.max_per_host,
             include_isp_blocked=args.include_isp_blocked,
             include_redirectors=args.include_redirectors,
         )

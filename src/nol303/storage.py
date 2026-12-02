@@ -12,6 +12,13 @@ from typing import Iterator
 from nol303.normalizer import NormalizedURL
 
 
+_HOST_KEY_SQL = (
+    "CASE WHEN instr(canonical_key, '/') > 0 "
+    "THEN substr(canonical_key, 1, instr(canonical_key, '/') - 1) "
+    "ELSE canonical_key END"
+)
+
+
 def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
@@ -283,6 +290,7 @@ class Database:
         size: int = 20,
         category: str = "all",
         max_per_root: int = 2,
+        max_per_host: int = 1,
         include_isp_blocked: bool = False,
         include_redirectors: bool = False,
         ttl_minutes: int = 30,
@@ -303,39 +311,55 @@ class Database:
             clauses.append("is_redirector = 0")
 
         where_sql = " AND ".join(clauses)
+        is_path_expr = "CASE WHEN instr(canonical_key, '/') = 0 THEN 0 ELSE 1 END"
 
         with self._connect(isolation_level=None) as conn:
             conn.execute("BEGIN IMMEDIATE")
             self._release_expired_in_tx(conn, now)
-            if max_per_root > 0:
-                rows = conn.execute(
-                    f"""
-                    WITH ranked AS (
-                        SELECT *,
-                               ROW_NUMBER() OVER (
-                                   PARTITION BY root_domain
-                                   ORDER BY confidence DESC, created_at ASC
-                               ) AS rn
-                        FROM candidates
-                        WHERE {where_sql}
-                    )
-                    SELECT * FROM ranked
-                    WHERE rn <= ?
-                    ORDER BY confidence DESC, created_at ASC
-                    LIMIT ?
-                    """,
-                    (*params, max_per_root, clamped_size),
-                ).fetchall()
-            else:
-                rows = conn.execute(
-                    f"""
-                    SELECT * FROM candidates
+            rows = conn.execute(
+                f"""
+                WITH eligible AS (
+                    SELECT *,
+                           {_HOST_KEY_SQL} AS host_key,
+                           {is_path_expr} AS is_path
+                    FROM candidates
                     WHERE {where_sql}
-                    ORDER BY confidence DESC, created_at ASC
-                    LIMIT ?
-                    """,
-                    (*params, clamped_size),
-                ).fetchall()
+                ),
+                held_hosts AS (
+                    SELECT {_HOST_KEY_SQL} AS h, COUNT(*) AS held_cnt
+                    FROM candidates
+                    WHERE status IN ('claimed', 'submitted')
+                    GROUP BY h
+                ),
+                host_ranked AS (
+                    SELECT e.*,
+                           COALESCE(hh.held_cnt, 0) AS held_cnt,
+                           ROW_NUMBER() OVER (
+                               PARTITION BY e.host_key
+                               ORDER BY e.is_path ASC, e.confidence DESC, e.created_at ASC
+                           ) AS host_rn
+                    FROM eligible e
+                    LEFT JOIN held_hosts hh ON hh.h = e.host_key
+                ),
+                host_filtered AS (
+                    SELECT * FROM host_ranked
+                    WHERE (? <= 0) OR (held_cnt + host_rn <= ?)
+                ),
+                root_ranked AS (
+                    SELECT *,
+                           ROW_NUMBER() OVER (
+                               PARTITION BY root_domain
+                               ORDER BY is_path ASC, confidence DESC, created_at ASC
+                           ) AS root_rn
+                    FROM host_filtered
+                )
+                SELECT * FROM root_ranked
+                WHERE (? <= 0) OR (root_rn <= ?)
+                ORDER BY confidence DESC, is_path ASC, created_at ASC
+                LIMIT ?
+                """,
+                (*params, max_per_host, max_per_host, max_per_root, max_per_root, clamped_size),
+            ).fetchall()
 
             picked_keys = [row["canonical_key"] for row in rows]
 
@@ -588,8 +612,23 @@ class Database:
                 WHERE status = 'verified_positive'
                 """
             ).fetchone()
+            host_row = conn.execute(
+                f"""
+                SELECT COUNT(DISTINCT {_HOST_KEY_SQL}) AS ready_clean_hosts
+                FROM candidates
+                WHERE status = 'verified_positive'
+                  AND isp_blocked = 0
+                  AND is_redirector = 0
+                  AND {_HOST_KEY_SQL} NOT IN (
+                      SELECT DISTINCT {_HOST_KEY_SQL}
+                      FROM candidates
+                      WHERE status IN ('claimed', 'submitted')
+                  )
+                """
+            ).fetchone()
         stats = {row["status"]: int(row["cnt"]) for row in rows}
         stats["ready_clean"] = int((ready_row["ready_clean"] or 0) if ready_row else 0)
+        stats["ready_clean_hosts"] = int((host_row["ready_clean_hosts"] or 0) if host_row else 0)
         stats["ready_isp_blocked"] = int((ready_row["ready_isp_blocked"] or 0) if ready_row else 0)
         stats["ready_redirector"] = int((ready_row["ready_redirector"] or 0) if ready_row else 0)
         return stats

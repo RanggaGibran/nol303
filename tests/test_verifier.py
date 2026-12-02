@@ -308,3 +308,46 @@ def test_run_probe_binary_handles_unicode_line_separators():
     assert len(results) == 1
     assert results[0].http_status == 200
     assert "Test" in results[0].body
+
+
+def test_score_page_rejects_static_asset_paths_and_non_indonesian_casino_blogs():
+    st_img, _, _, _ = score_page(
+        "https://togel1th.com/Mitratogel.webp",
+        "Mitratogel",
+        "",
+        "Daftar Togel Toto Bandar Judi Slot Gacor",
+    )
+    assert st_img == "false_positive"
+
+    st_map, _, _, _ = score_page(
+        "https://1300inflate.com.au/sitemap",
+        "Sitemap Slot",
+        "",
+        "Slot Gacor Deposit QRIS Pragmatic",
+    )
+    assert st_map == "false_positive"
+
+    st_uk, _, _, _ = score_page(
+        "https://britishicehockey.co.uk/non-gamstop-casinos",
+        "Best Non-GamStop Casinos UK",
+        "Top online casinos without gamstop restrictions",
+        "Compare online casinos, baccarat, slot, pragmatic play, deposit bonus and rtp payout rates.",
+    )
+    assert st_uk == "false_positive"
+
+    st_fr, _, _, _ = score_page(
+        "https://cnrm-game.fr/casino-sans-kyc",
+        "Meilleur Casino Sans KYC en Ligne",
+        "",
+        "Jouer au casino en ligne, baccarat, pragmatic play, slot et rtp eleve.",
+    )
+    assert st_fr == "false_positive"
+
+    st_hacked_id, cat_id, _, _ = score_page(
+        "https://nastatku-usti.cz/",
+        "Bandar Slot Gacor Terpercaya",
+        "Situs judi online resmi Indonesia",
+        "Daftar slot gacor maxwin deposit qris tanpa potongan pragmatic pgsoft togel.",
+    )
+    assert st_hacked_id == "verified_positive"
+    assert cat_id == "judol"

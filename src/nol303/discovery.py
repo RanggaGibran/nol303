@@ -10,7 +10,7 @@ from bs4 import BeautifulSoup
 
 from nol303.normalizer import InvalidURLError, NormalizedURL, normalize_url
 from nol303.storage import Database
-from nol303.verifier import PUBLIC_SHORTENERS
+from nol303.verifier import PUBLIC_SHORTENERS, is_non_page_asset_url
 
 DEFAULT_CRTSH_KEYWORDS = [
     "slotgacor",
@@ -190,7 +190,7 @@ def discover_urlscan(
                 if not page_url:
                     continue
                 url_str = str(page_url).strip()
-                if url_str and url_str not in seen_urls:
+                if url_str and url_str not in seen_urls and not is_non_page_asset_url(url_str):
                     seen_urls.add(url_str)
                     items.append(DiscoveryItem(raw_url=url_str, source="urlscan", seed_ref=q))
     finally:
@@ -228,7 +228,12 @@ def expand_mirrors(
                 if parts.scheme not in ("http", "https") or not parts.hostname:
                     continue
                 target_host = _strip_www(parts.hostname)
-                if not target_host or target_host == seed_host or _is_ignored_host(target_host):
+                if (
+                    not target_host
+                    or target_host == seed_host
+                    or _is_ignored_host(target_host)
+                    or is_non_page_asset_url(abs_url)
+                ):
                     continue
                 if abs_url not in seen_urls:
                     seen_urls.add(abs_url)
@@ -282,7 +287,7 @@ def discover_search_api(
                 if not link:
                     continue
                 url_str = str(link).strip()
-                if url_str and url_str not in seen_urls:
+                if url_str and url_str not in seen_urls and not is_non_page_asset_url(url_str):
                     seen_urls.add(url_str)
                     items.append(DiscoveryItem(raw_url=url_str, source=f"search:{prov}", seed_ref=q))
     finally:
