@@ -201,8 +201,9 @@ _JUDOL_ID_MARKERS = (
     "rupiah",
     "daftar",
     "situs",
-    "masuk",
+    "beranda",
     "resmi",
+    "terpercaya",
     "link alternatif",
     "rtp live",
     "bonus new member",
@@ -229,6 +230,12 @@ _FOREIGN_GAMBLING_NEGATIVES = (
     "sports betting",
     "gambling commission",
     "begambleaware",
+    "gamcare",
+    "online casino malaysia",
+    "casino malaysia",
+    "malaysia",
+    "log masuk",
+    "myr",
 )
 
 

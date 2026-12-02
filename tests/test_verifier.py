@@ -343,6 +343,23 @@ def test_score_page_rejects_static_asset_paths_and_non_indonesian_casino_blogs()
     )
     assert st_fr == "false_positive"
 
+    st_my, _, _, _ = score_page(
+        "https://patek99.asia/",
+        "PATEK99 | Trusted Online Casino Malaysia | Free Credit",
+        "Log Masuk Dapatkan 688MYR",
+        "Log Masuk slot casino baccarat pragmatic deposit rtp kebajikan sukan.",
+    )
+    assert st_my == "false_positive"
+
+    st_oma, cat_oma, _, _ = score_page(
+        "https://omacuansedap.com/",
+        "OmaCuan | Situs Betting Online dengan Game Terlengkap di Indonesia",
+        "Selamat Datang di OmaCuan",
+        "Beranda Daftar Live Chat Slot Casino Togel Deposit Withdraw",
+    )
+    assert st_oma == "verified_positive"
+    assert cat_oma == "judol"
+
     st_hacked_id, cat_id, _, _ = score_page(
         "https://nastatku-usti.cz/",
         "Bandar Slot Gacor Terpercaya",
