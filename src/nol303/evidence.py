@@ -445,35 +445,99 @@ def query_urlscan_permalink(domain: str, client: httpx.Client | None = None, tim
             http_client.close()
 
 
+def _probe_first_exposed(
+    base_url: str,
+    paths: tuple[str, ...],
+    validator: Callable[[str], bool],
+    http_client: httpx.Client,
+    timeout: float,
+) -> dict[str, object]:
+    last_url = urljoin(base_url, paths[0]) if paths else base_url
+    last_status = 0
+    for path in paths:
+        target = path if path.startswith(("http://", "https://")) else urljoin(base_url, path)
+        last_url = target
+        try:
+            resp = http_client.get(target, timeout=timeout)
+            last_status = resp.status_code
+            body = resp.text[:4096]
+            if resp.status_code == 200 and validator(body):
+                return {"url": target, "status": 200, "exposed": True, "excerpt": body[:400]}
+        except httpx.HTTPError:
+            continue
+    return {"url": last_url, "status": last_status, "exposed": False, "excerpt": ""}
+
+
+def _extract_sourcemap_candidates(base_url: str, html: str) -> tuple[str, ...]:
+    if not html:
+        return ()
+    soup = BeautifulSoup(html, "html.parser")
+    base_host = (urlsplit(base_url).hostname or "").lower()
+    maps: list[str] = []
+    for script in soup.find_all("script", src=True):
+        src_url = urljoin(base_url, str(script["src"]).strip())
+        parts = urlsplit(src_url)
+        if parts.scheme not in ("http", "https") or (parts.hostname or "").lower() != base_host:
+            continue
+        if parts.path.endswith(".js") and not parts.path.endswith(".min.js"):
+            cand = f"{parts.scheme}://{parts.netloc}{parts.path}.map"
+            if cand not in maps:
+                maps.append(cand)
+        if len(maps) >= 3:
+            break
+    return tuple(maps)
+
+
 def probe_public_deep_paths(
     base_url: str,
+    html: str = "",
     client: httpx.Client | None = None,
     timeout: float = 6.0,
 ) -> dict[str, dict[str, object]]:
-    """Perform read-only public HTTP GET checks for accidental .git, .env, or sitemap leaks."""
+    """Perform read-only public HTTP GET checks for accidental config, log, dump, dirlist, or sourcemap leaks."""
     owns = client is None
     http_client = client if client is not None else httpx.Client(timeout=timeout, follow_redirects=False)
-    checks = {
-        "git": ("/.git/config", lambda b: "[core]" in b and "<html" not in b.lower()),
-        "env": ("/.env", lambda b: ("APP_KEY=" in b or "DB_HOST=" in b or "DB_DATABASE=" in b) and "<html" not in b.lower()),
-        "sitemap": ("/sitemap.xml", lambda b: "<urlset" in b.lower() or "<sitemapindex" in b.lower()),
+    checks: dict[str, tuple[tuple[str, ...], Callable[[str], bool]]] = {
+        "git": (("/.git/config",), lambda b: "[core]" in b and "<html" not in b.lower()),
+        "env": (
+            ("/.env", "/.env.bak"),
+            lambda b: any(k in b for k in ("APP_KEY=", "DB_HOST=", "DB_DATABASE=", "APP_SECRET="))
+            and "<html" not in b.lower(),
+        ),
+        "log": (
+            ("/storage/logs/laravel.log", "/debug.log", "/error.log", "/telescope"),
+            lambda b: (
+                any(k in b.lower() for k in ("production.error", "stack trace", "php fatal", "[20"))
+                and "<html" not in b.lower()
+            )
+            or ("laravel telescope" in b.lower()),
+        ),
+        "dirlist": (
+            ("/uploads/", "/images/", "/backup/", "/assets/"),
+            lambda b: any(k in b.lower() for k in ("<title>index of /", "<h1>index of /", "parent directory")),
+        ),
+        "sql": (
+            ("/backup.sql", "/dump.sql", "/db.sql"),
+            lambda b: any(k in b.lower() for k in ("-- mysql dump", "create table", "insert into"))
+            and "<html" not in b.lower(),
+        ),
+        "pma": (
+            ("/phpmyadmin/", "/adminer.php", "/pma/"),
+            lambda b: ("phpmyadmin" in b.lower() or "adminer" in b.lower()) and "<input" in b.lower(),
+        ),
+        "sitemap": (("/sitemap.xml",), lambda b: "<urlset" in b.lower() or "<sitemapindex" in b.lower()),
     }
+    sourcemap_urls = _extract_sourcemap_candidates(base_url, html)
+    if sourcemap_urls:
+        checks["sourcemap"] = (
+            sourcemap_urls,
+            lambda b: '"version"' in b and '"mappings"' in b and "<html" not in b.lower(),
+        )
+
     out: dict[str, dict[str, object]] = {}
     try:
-        for name, (path, validator) in checks.items():
-            target = urljoin(base_url, path)
-            try:
-                resp = http_client.get(target, timeout=timeout)
-                body = resp.text[:4096]
-                exposed = resp.status_code == 200 and validator(body)
-                out[name] = {
-                    "url": target,
-                    "status": resp.status_code,
-                    "exposed": exposed,
-                    "excerpt": body[:400] if exposed else "",
-                }
-            except httpx.HTTPError:
-                out[name] = {"url": target, "status": 0, "exposed": False, "excerpt": ""}
+        for name, (paths, validator) in checks.items():
+            out[name] = _probe_first_exposed(base_url, paths, validator, http_client, timeout)
         return out
     finally:
         if owns:
@@ -698,7 +762,7 @@ def collect_seed_evidence(
         rdap = query_rdap(root, client=client)
         sans = query_crtsh_sans(seed_host, client=client)
         urlscan_link = query_urlscan_permalink(seed_host, client=client)
-        deep_public = probe_public_deep_paths(target_url, client=client)
+        deep_public = probe_public_deep_paths(target_url, html=html, client=client)
 
         screenshots: dict[str, str] = {}
         if take_screenshots and out_dir is not None and settings.chromium_bin is not None:
@@ -736,10 +800,34 @@ def collect_seed_evidence(
                     "payments": intel["payments"],
                     "legal_claims": intel["legal_claims"],
                     "adsense_ids": intel["adsense_ids"],
+                    "registrar": rdap.get("registrar", ""),
+                    "abuse_email": rdap.get("abuse_email", ""),
+                    "urlscan_permalink": urlscan_link or "",
+                    "quotes": intel["quotes"],
+                    "deep_public": deep_public,
                 },
             )
+            merged_tickets = list(abuse_tickets or [])
+            merged_aduans = list(aduan_refs or [])
+            seen_refs = {t.get("ref_id") for t in merged_tickets + merged_aduans if t.get("ref_id")}
+            effect_status = ""
+            for log in db.list_takedown_logs(root) + (db.list_takedown_logs(seed_host) if seed_host != root else []):
+                if log.status == "nxdomain":
+                    effect_status = "nxdomain"
+                elif log.status == "blocked" and effect_status != "nxdomain":
+                    effect_status = "isp_blocked"
+                if not log.ref_id or log.ref_id in seen_refs:
+                    continue
+                seen_refs.add(log.ref_id)
+                if log.channel == "aduankonten":
+                    merged_aduans.append({"target": log.target, "ref_id": log.ref_id, "status": log.status})
+                elif log.channel != "cekrekening":
+                    merged_tickets.append({"target": log.target, "ref_id": log.ref_id, "status": log.status})
         else:
             inferred_cat = category_claim or "judol"
+            merged_tickets = list(abuse_tickets or [])
+            merged_aduans = list(aduan_refs or [])
+            effect_status = ""
 
         cat_map = {"judol": "judol", "pinjol": "ilegal_lain", "scam": "penipuan"}
         norm_cat = category_claim if category_claim in ("judol", "penipuan", "ilegal_lain", "tidak_yakin") else cat_map.get(inferred_cat, "judol")
@@ -781,8 +869,9 @@ def collect_seed_evidence(
             "cluster": cluster,
             "tools_used": _used_tools_list(tel is not None, urlscan_link, sans, screenshots),
             "ai_used": [],
-            "abuse_tickets": abuse_tickets or [],
-            "aduan_refs": aduan_refs or [],
+            "abuse_tickets": merged_tickets,
+            "aduan_refs": merged_aduans,
+            "effect_status": effect_status,
             "signal_hash": hashlib.sha256(f"{seed_host}|{found_at}".encode()).hexdigest()[:12],
         }
     finally:

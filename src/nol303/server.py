@@ -16,6 +16,7 @@ from nol303.dossier import build_submission_bundle
 from nol303.evidence import collect_seed_evidence, harvest_domain_signals
 from nol303.normalizer import InvalidURLError, normalize_seed_domain, urls_to_canonical_keys
 from nol303.storage import ClusterRecord, Database
+from nol303.takedown import build_cached_evidence, build_takedown_kit, check_takedown_effect
 
 
 class ClaimRequest(BaseModel):
@@ -48,6 +49,26 @@ class GenerateDossierRequest(BaseModel):
     aduan_ref: str | None = None
     team: str | None = None
     contact: str | None = None
+
+
+class TakedownKitRequest(BaseModel):
+    seed_domain: str = Field(min_length=3, max_length=255)
+    live_probe: bool = False
+    team: str | None = None
+    contact: str | None = None
+
+
+class TakedownLogRequest(BaseModel):
+    seed_domain: str = Field(min_length=3, max_length=255)
+    channel: str = Field(min_length=1, max_length=40)
+    target: str = Field(min_length=1, max_length=200)
+    ref_id: str = Field(min_length=1, max_length=120)
+    status: Literal["draft", "sent", "ack", "blocked", "nxdomain"] = "sent"
+    notes: str | None = None
+
+
+class TakedownCheckRequest(BaseModel):
+    seed_domain: str = Field(min_length=3, max_length=255)
 
 
 _INDEX_HTML = """<!doctype html>
@@ -133,6 +154,45 @@ _INDEX_HTML = """<!doctype html>
   <div class="card">
     <h2>Top Klaster Operator (Lintas Kelas Sinyal)</h2>
     <div id="clustersBox" class="muted">Memuat klaster...</div>
+  </div>
+
+  <div class="card">
+    <h2>Pusat Takedown Legal (Registrar / Cloudflare / Kemkomdigi / CekRekening)</h2>
+    <div class="muted" style="margin-bottom: 8px;">Buat draf laporan abuse berbasis bukti real domain dan klaster, catat tiket atau aduan resmi, lalu verifikasi apakah domain sudah NXDOMAIN atau terblokir ISP.</div>
+    <div class="row">
+      <input id="tdSeedInput" placeholder="Domain target (kosongkan = pakai domain Generator Dossier)" style="flex: 1; min-width: 240px;" />
+      <label style="display: flex; align-items: center; gap: 6px; font-size: 13px;"><input type="checkbox" id="tdLiveCheck" /> Probe live (+)</label>
+      <button id="tdKitBtn" onclick="loadTakedownKit()">Ambil Draft Takedown</button>
+      <button id="tdEffectBtn" onclick="checkTakedownEffect()">Cek Efek Takedown</button>
+    </div>
+    <div id="tdStatusBox" class="muted" style="margin-top: 8px;">Masukkan domain lalu klik Ambil Draft Takedown atau Cek Efek Takedown.</div>
+    <div id="tdKitBox" style="margin-top: 10px;"></div>
+    <div style="margin-top: 14px; font-weight: 600; font-size: 14px;">Catat Nomor Tiket / Aduan Resmi</div>
+    <div class="row" style="margin-top: 6px;">
+      <select id="tdChannel">
+        <option value="registrar">Registrar Abuse</option>
+        <option value="cloudflare">Cloudflare Abuse</option>
+        <option value="aduankonten">Aduan Konten Kemkomdigi</option>
+        <option value="cekrekening">CekRekening.id</option>
+        <option value="hosting">Hosting / ASN Abuse</option>
+        <option value="other">Lainnya</option>
+      </select>
+      <input id="tdTarget" placeholder="Target (mis. NameCheap / Komdigi)" style="min-width: 170px;" />
+      <input id="tdRefId" placeholder="Ref Tiket / Aduan (mis. NC-77120)" style="min-width: 170px;" />
+      <select id="tdLogStatus">
+        <option value="sent">sent</option>
+        <option value="ack">ack</option>
+        <option value="blocked">blocked</option>
+        <option value="nxdomain">nxdomain</option>
+        <option value="draft">draft</option>
+      </select>
+      <button id="tdLogBtn" onclick="saveTakedownLog()">Catat Log</button>
+    </div>
+    <div style="margin-top: 12px; display: flex; justify-content: space-between; align-items: center;">
+      <span style="font-weight: 600; font-size: 14px;">Riwayat Tiket &amp; Efek Takedown</span>
+      <button onclick="loadTakedownLogs()">Segarkan Log</button>
+    </div>
+    <div id="tdLogsBox" class="muted" style="margin-top: 6px;">Memuat log takedown...</div>
   </div>
 
   <div class="card">
@@ -548,6 +608,227 @@ _INDEX_HTML = """<!doctype html>
     }
 
     refreshAll();
+    async function copyTakedownText(text, btn) {
+      try {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          await navigator.clipboard.writeText(text);
+        } else {
+          const ta = document.createElement("textarea");
+          ta.value = text;
+          document.body.appendChild(ta);
+          ta.select();
+          document.execCommand("copy");
+          document.body.removeChild(ta);
+        }
+        if (btn) {
+          const prev = btn.textContent;
+          btn.textContent = "Tersalin";
+          setTimeout(() => { btn.textContent = prev; }, 1200);
+        }
+      } catch (_err) {
+        // Ignore clipboard errors in headless environments
+      }
+    }
+
+    function resolveTakedownSeed() {
+      const tdEl = document.getElementById("tdSeedInput");
+      const genEl = document.getElementById("seedInput");
+      const val = ((tdEl && tdEl.value) || (genEl && genEl.value) || "").trim();
+      if (tdEl && !tdEl.value.trim() && val) tdEl.value = val;
+      return val;
+    }
+
+    async function loadTakedownKit() {
+      const seed = resolveTakedownSeed();
+      const statusBox = document.getElementById("tdStatusBox");
+      const kitBox = document.getElementById("tdKitBox");
+      if (!seed) {
+        statusBox.textContent = "Isi domain target terlebih dahulu.";
+        return;
+      }
+      const liveProbe = Boolean(document.getElementById("tdLiveCheck")?.checked);
+      const btn = document.getElementById("tdKitBtn");
+      btn.disabled = true;
+      statusBox.textContent = liveProbe ? `Mengumpulkan bukti live untuk ${seed}...` : `Menyusun draf takedown dari sinyal tersimpan untuk ${seed}...`;
+      try {
+        const res = await apiJson("/api/takedown/kit", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ seed_domain: seed, live_probe: liveProbe }),
+        });
+        kitBox.replaceChildren();
+        statusBox.textContent = `Draf siap untuk ${res.seed_domain} (${(res.cluster_members || []).length} domain klaster, ${(res.rails || []).length} kanal resmi).`;
+        for (const rail of (res.rails || [])) {
+          const box = document.createElement("div");
+          box.style.cssText = "border: 1px solid rgba(128,128,128,0.35); border-radius: 8px; padding: 10px; margin-bottom: 10px;";
+
+          const head = document.createElement("div");
+          head.style.cssText = "font-weight: 600; margin-bottom: 4px;";
+          head.textContent = `[${rail.channel}] ${rail.title}`;
+          box.appendChild(head);
+
+          const meta = document.createElement("div");
+          meta.className = "muted";
+          meta.style.marginBottom = "6px";
+          meta.textContent = `Kepada: ${rail.to} | Subjek: ${rail.subject}`;
+          box.appendChild(meta);
+
+          const ta = document.createElement("textarea");
+          ta.readOnly = true;
+          ta.rows = 6;
+          ta.style.cssText = "width: 100%; font-family: monospace; font-size: 12px; box-sizing: border-box;";
+          ta.value = rail.body || "";
+          box.appendChild(ta);
+
+          const actions = document.createElement("div");
+          actions.className = "row";
+          actions.style.marginTop = "6px";
+
+          const cpBody = document.createElement("button");
+          cpBody.type = "button";
+          cpBody.textContent = "Salin Isi";
+          cpBody.onclick = () => copyTakedownText(rail.body || "", cpBody);
+          actions.appendChild(cpBody);
+
+          const cpSubj = document.createElement("button");
+          cpSubj.type = "button";
+          cpSubj.textContent = "Salin Subjek";
+          cpSubj.onclick = () => copyTakedownText(rail.subject || "", cpSubj);
+          actions.appendChild(cpSubj);
+
+          const fillBtn = document.createElement("button");
+          fillBtn.type = "button";
+          fillBtn.textContent = "Isi Form Log";
+          fillBtn.onclick = () => {
+            document.getElementById("tdChannel").value = rail.channel || "other";
+            document.getElementById("tdTarget").value = rail.to || rail.title || "";
+            document.getElementById("tdRefId").focus();
+          };
+          actions.appendChild(fillBtn);
+
+          if (rail.mailto_uri && String(rail.mailto_uri).startsWith("mailto:")) {
+            const ml = document.createElement("a");
+            ml.href = rail.mailto_uri;
+            ml.textContent = "Buka Email";
+            ml.style.cssText = "align-self: center; font-size: 13px;";
+            actions.appendChild(ml);
+          }
+          if (rail.portal_url && (rail.portal_url.startsWith("https://") || rail.portal_url.startsWith("http://"))) {
+            const pl = document.createElement("a");
+            pl.href = rail.portal_url;
+            pl.target = "_blank";
+            pl.rel = "noopener noreferrer";
+            pl.textContent = "Buka Portal";
+            pl.style.cssText = "align-self: center; font-size: 13px;";
+            actions.appendChild(pl);
+          }
+
+          box.appendChild(actions);
+          kitBox.appendChild(box);
+        }
+      } catch (err) {
+        statusBox.textContent = `Gagal membuat draf: ${err.message || err}`;
+      } finally {
+        btn.disabled = false;
+      }
+    }
+
+    async function saveTakedownLog() {
+      const seed = resolveTakedownSeed();
+      const statusBox = document.getElementById("tdStatusBox");
+      const channel = document.getElementById("tdChannel").value;
+      const target = document.getElementById("tdTarget").value.trim();
+      const refId = document.getElementById("tdRefId").value.trim();
+      const status = document.getElementById("tdLogStatus").value;
+      if (!seed || !target || !refId) {
+        statusBox.textContent = "Domain, Target, dan Ref Tiket wajib diisi untuk mencatat log.";
+        return;
+      }
+      const btn = document.getElementById("tdLogBtn");
+      btn.disabled = true;
+      try {
+        const res = await apiJson("/api/takedown/log", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ seed_domain: seed, channel, target, ref_id: refId, status }),
+        });
+        statusBox.textContent = `Tercatat #${res.id}: ${res.seed_domain} [${res.channel}] ref=${res.ref_id} (${res.status}).`;
+        document.getElementById("tdRefId").value = "";
+        await loadTakedownLogs();
+      } catch (err) {
+        statusBox.textContent = `Gagal menyimpan log: ${err.message || err}`;
+      } finally {
+        btn.disabled = false;
+      }
+    }
+
+    async function checkTakedownEffect() {
+      const seed = resolveTakedownSeed();
+      const statusBox = document.getElementById("tdStatusBox");
+      if (!seed) {
+        statusBox.textContent = "Isi domain target terlebih dahulu untuk cek efek.";
+        return;
+      }
+      const btn = document.getElementById("tdEffectBtn");
+      btn.disabled = true;
+      statusBox.textContent = `Mengecek DNS/HTTP live untuk ${seed}...`;
+      try {
+        const res = await apiJson("/api/takedown/check", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ seed_domain: seed }),
+        });
+        const ips = (res.doh_ips || []).join(", ") || "-";
+        statusBox.textContent = `Efek ${res.seed_domain}: status=${res.effect_status} | DoH rcode=${res.doh_rcode} | IP=${ips} | HTTP=${res.http_status} | ISP Blocked=${res.isp_blocked ? "YA" : "TIDAK"} | Klaim=${res.suggested_item_code || "-"}`;
+        await loadTakedownLogs();
+      } catch (err) {
+        statusBox.textContent = `Gagal cek efek: ${err.message || err}`;
+      } finally {
+        btn.disabled = false;
+      }
+    }
+
+    async function loadTakedownLogs() {
+      const box = document.getElementById("tdLogsBox");
+      try {
+        const res = await apiJson("/api/takedown/logs?limit=30");
+        const logs = res.logs || [];
+        if (!logs.length) {
+          box.textContent = "Belum ada tiket abuse atau aduan tercatat.";
+          return;
+        }
+        const tbl = document.createElement("table");
+        tbl.style.cssText = "width: 100%; border-collapse: collapse; font-size: 13px;";
+        const thead = document.createElement("thead");
+        const hrow = document.createElement("tr");
+        for (const h of ["Domain", "Kanal", "Target", "Ref Tiket", "Status", "Diperbarui"]) {
+          const th = document.createElement("th");
+          th.style.cssText = "text-align: left; padding: 6px; border-bottom: 1px solid rgba(128,128,128,0.35);";
+          th.textContent = h;
+          hrow.appendChild(th);
+        }
+        thead.appendChild(hrow);
+        tbl.appendChild(thead);
+
+        const tbody = document.createElement("tbody");
+        for (const rec of logs) {
+          const tr = document.createElement("tr");
+          for (const val of [rec.seed_domain, rec.channel, rec.target, rec.ref_id, rec.status, rec.updated_at]) {
+            const td = document.createElement("td");
+            td.style.cssText = "padding: 6px; border-bottom: 1px solid rgba(128,128,128,0.2);";
+            td.textContent = String(val ?? "");
+            tr.appendChild(td);
+          }
+          tbody.appendChild(tr);
+        }
+        tbl.appendChild(tbody);
+        box.replaceChildren(tbl);
+      } catch (err) {
+        box.textContent = `Gagal memuat log: ${err.message || err}`;
+      }
+    }
+
+    setTimeout(loadTakedownLogs, 100);
   </script>
 </body>
 </html>
@@ -751,6 +1032,87 @@ def create_app(
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         return {"submission_id": submission_id, "status": "submitted", "quota": db.get_submission_quota_status()}
+
+    @app.post("/api/takedown/kit")
+    def takedown_kit(req: TakedownKitRequest) -> dict[str, object]:
+        try:
+            seed = normalize_seed_domain(req.seed_domain)
+        except InvalidURLError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        active_settings = settings or load_settings()
+        evidence = (
+            collect_seed_evidence(seed, settings=active_settings, db=db, take_screenshots=False)
+            if req.live_probe
+            else build_cached_evidence(db, seed)
+        )
+        return build_takedown_kit(
+            evidence,
+            team=req.team or active_settings.team_name,
+            contact=req.contact if req.contact is not None else active_settings.team_contact,
+        )
+
+    @app.post("/api/takedown/log")
+    def takedown_log(req: TakedownLogRequest) -> dict[str, object]:
+        try:
+            seed = normalize_seed_domain(req.seed_domain)
+        except InvalidURLError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        channel = req.channel.strip().lower()
+        target = req.target.strip()
+        ref_id = req.ref_id.strip()
+        log_id = db.record_takedown_log(
+            seed,
+            channel=channel,
+            target=target,
+            ref_id=ref_id,
+            status=req.status,
+            notes=req.notes,
+        )
+        return {
+            "ok": True,
+            "id": log_id,
+            "seed_domain": seed,
+            "channel": channel,
+            "target": target,
+            "ref_id": ref_id,
+            "status": req.status,
+        }
+
+    @app.get("/api/takedown/logs")
+    def takedown_logs(seed_domain: str | None = None, limit: int = 100) -> dict[str, object]:
+        seed: str | None = None
+        if seed_domain and seed_domain.strip():
+            try:
+                seed = normalize_seed_domain(seed_domain)
+            except InvalidURLError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+        records = db.list_takedown_logs(seed, limit=max(1, min(limit, 500)))
+        return {
+            "logs": [
+                {
+                    "id": rec.id,
+                    "seed_domain": rec.seed_domain,
+                    "channel": rec.channel,
+                    "target": rec.target,
+                    "ref_id": rec.ref_id,
+                    "status": rec.status,
+                    "notes": rec.notes,
+                    "created_at": rec.created_at,
+                    "updated_at": rec.updated_at,
+                }
+                for rec in records
+            ]
+        }
+
+    @app.post("/api/takedown/check")
+    def takedown_check(req: TakedownCheckRequest) -> dict[str, object]:
+        try:
+            seed = normalize_seed_domain(req.seed_domain)
+        except InvalidURLError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return check_takedown_effect(seed, settings=settings or load_settings(), db=db)
 
     @app.post("/api/batches/claim")
     def claim_batch(req: ClaimRequest) -> dict[str, object]:

@@ -19,9 +19,12 @@ from nol303.discovery import (
     ingest_items,
     parse_url_file,
 )
+import json
+
 from nol303.dossier import build_submission_bundle
 from nol303.evidence import collect_seed_evidence, harvest_domain_signals
 from nol303.normalizer import normalize_seed_domain, urls_to_canonical_keys
+from nol303.takedown import build_cached_evidence, build_takedown_kit, check_takedown_effect
 from nol303.server import create_app
 from nol303.storage import Database
 from nol303.verifier import run_verification
@@ -107,6 +110,25 @@ def build_parser() -> argparse.ArgumentParser:
     p_dos.add_argument("--aduan-ref", action="append", default=[])
     p_dos.add_argument("--no-screenshot", action="store_true")
     p_dos.add_argument("--submit", action="store_true")
+
+    p_tkit = sub.add_parser("takedown-kit", help="Buat draft laporan legal (registrar/Cloudflare/Komdigi/CekRekening)")
+    p_tkit.add_argument("seed_domain")
+    p_tkit.add_argument("--team", default=None)
+    p_tkit.add_argument("--contact", default=None)
+    p_tkit.add_argument("--live", action="store_true", help="Kumpulkan bukti live terlebih dahulu")
+    p_tkit.add_argument("--json", action="store_true")
+
+    p_tlog = sub.add_parser("takedown-log", help="Catat nomor tiket abuse / aduan Komdigi ke database")
+    p_tlog.add_argument("seed_domain")
+    p_tlog.add_argument("--channel", required=True, help="registrar|hosting|cloudflare|aduankonten|cekrekening|other")
+    p_tlog.add_argument("--target", required=True, help="Nama registrar / provider / portal")
+    p_tlog.add_argument("--ref-id", required=True, help="Nomor tiket / aduan")
+    p_tlog.add_argument("--status", default="sent", choices=["draft", "sent", "ack", "blocked", "nxdomain"])
+    p_tlog.add_argument("--notes", default=None)
+
+    p_tchk = sub.add_parser("takedown-check", help="Cek status DNS/HTTP domain untuk verifikasi efek takedown")
+    p_tchk.add_argument("seed_domain")
+    p_tchk.add_argument("--json", action="store_true")
 
     return parser
 
@@ -337,6 +359,59 @@ def main(argv: list[str] | None = None) -> int:
         print(f"score: raw={res['raw_score']} capped={res['capped_score']}")
         print(f"claims_json: {res['claims_path']}")
         print(f"dossier_pdf: {res['pdf_path']} ({res['pdf_bytes']} bytes)")
+        return 0
+
+    if args.command == "takedown-kit":
+        db.init_schema()
+        seed = normalize_seed_domain(args.seed_domain)
+        if args.live:
+            evidence = collect_seed_evidence(seed, settings=settings, db=db, take_screenshots=False)
+        else:
+            evidence = build_cached_evidence(db, seed)
+        kit = build_takedown_kit(
+            evidence,
+            team=args.team or settings.team_name,
+            contact=args.contact if args.contact is not None else settings.team_contact,
+        )
+        if args.json:
+            print(json.dumps(kit, ensure_ascii=False, indent=2))
+        else:
+            print(f"seed_domain: {kit['seed_domain']} (cluster_domains={len(kit['cluster_members'])})")
+            for rail in kit["rails"]:
+                print(f"\n=== [{rail['channel']}] {rail['title']} ===")
+                print(f"To: {rail['to']}")
+                if rail["portal_url"]:
+                    print(f"Portal: {rail['portal_url']}")
+                print(f"Subject: {rail['subject']}")
+                print(rail["body"])
+        return 0
+
+    if args.command == "takedown-log":
+        db.init_schema()
+        seed = normalize_seed_domain(args.seed_domain)
+        log_id = db.record_takedown_log(
+            seed,
+            channel=args.channel.strip().lower(),
+            target=args.target.strip(),
+            ref_id=args.ref_id.strip(),
+            status=args.status,
+            notes=args.notes,
+        )
+        print(f"logged id={log_id} domain={seed} channel={args.channel.strip().lower()} ref_id={args.ref_id.strip()} status={args.status}")
+        return 0
+
+    if args.command == "takedown-check":
+        db.init_schema()
+        res = check_takedown_effect(args.seed_domain, settings=settings, db=db)
+        if args.json:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        else:
+            print(
+                f"domain={res['seed_domain']} effect={res['effect_status']} "
+                f"doh_rcode={res['doh_rcode']} ips={','.join(res['doh_ips']) or '-'} "
+                f"http={res['http_status']} isp_blocked={res['isp_blocked']} "
+                f"claim={res['suggested_item_code'] or '-'}"
+            )
         return 0
 
     return 1

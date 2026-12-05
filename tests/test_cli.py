@@ -184,3 +184,61 @@ def test_cli_clusters_and_dossier_generation(tmp_path: Path, capsys, monkeypatch
     assert "SUB-" in dos_out
     assert (out_dir / "claims.json").is_file()
     assert (out_dir / "dossier.pdf").is_file()
+
+
+def test_cli_takedown_commands(tmp_path: Path, monkeypatch, capsys):
+    import json
+    from nol303.storage import Database
+
+    db_path = tmp_path / "cli_td.db"
+    db = Database(db_path)
+    db.init_schema()
+    db.upsert_domain_signal(
+        "tdtest.xyz",
+        seed_url="https://tdtest.xyz",
+        ns_pair="ns1.cloudflare.com,ns2.cloudflare.com",
+        ips=["104.21.1.1"],
+        signals={"registrar": "NameCheap", "abuse_email": "abuse@namecheap.com"},
+    )
+
+    assert main(["--db", str(db_path), "takedown-kit", "tdtest.xyz", "--json"]) == 0
+    kit = json.loads(capsys.readouterr().out)
+    assert kit["seed_domain"] == "tdtest.xyz"
+    assert any(r["channel"] == "registrar" for r in kit["rails"])
+
+    assert (
+        main(
+            [
+                "--db",
+                str(db_path),
+                "takedown-log",
+                "tdtest.xyz",
+                "--channel",
+                "registrar",
+                "--target",
+                "NameCheap",
+                "--ref-id",
+                "NC-999",
+            ]
+        )
+        == 0
+    )
+    assert "ref_id=NC-999" in capsys.readouterr().out
+
+    monkeypatch.setattr(
+        "nol303.cli.check_takedown_effect",
+        lambda seed, settings, db=None: {
+            "seed_domain": "tdtest.xyz",
+            "effect_status": "nxdomain",
+            "doh_rcode": 3,
+            "doh_ips": [],
+            "http_status": 0,
+            "isp_blocked": False,
+            "final_url": "",
+            "suggested_item_code": "ACT_NXDOMAIN",
+        },
+    )
+    assert main(["--db", str(db_path), "takedown-check", "tdtest.xyz", "--json"]) == 0
+    chk = json.loads(capsys.readouterr().out)
+    assert chk["effect_status"] == "nxdomain"
+    assert chk["suggested_item_code"] == "ACT_NXDOMAIN"

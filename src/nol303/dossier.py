@@ -210,6 +210,17 @@ class _DossierPDF(FPDF):
         self.ln(2)
 
 
+_DEEP_CLAIM_MAP = {
+    "git": "DEEP_GIT",
+    "env": "DEEP_ENV",
+    "log": "DEEP_LOG",
+    "dirlist": "DEEP_DIRLIST",
+    "sourcemap": "DEEP_SOURCEMAP",
+    "pma": "DEEP_PMA",
+    "sql": "DEEP_SQL",
+}
+
+
 def _derive_claims(
     evidence: dict[str, Any],
     pages: dict[str, int],
@@ -290,19 +301,24 @@ def _derive_claims(
 
     deep = evidence.get("deep_public") or {}
     if "deep" in pages:
-        if (deep.get("git") or {}).get("exposed"):
-            add_claim("DEEP_GIT", "deep")
-        if (deep.get("env") or {}).get("exposed"):
-            add_claim("DEEP_ENV", "deep")
+        for key, code in _DEEP_CLAIM_MAP.items():
+            if isinstance(deep.get(key), dict) and deep[key].get("exposed"):
+                add_claim(code, "deep")
 
     has_p1_4 = any(1 <= OFFICIAL_ITEM_POINTS[c["item_code"]] <= 4 for c in claims)
     tickets = [t for t in (evidence.get("abuse_tickets") or []) if t.get("ref_id")]
     aduans = [a for a in (evidence.get("aduan_refs") or []) if a.get("ref_id")]
+    effect_status = str(evidence.get("effect_status") or "")
     if "actions" in pages:
-        if tickets and aduans and has_p1_4:
+        if effect_status == "nxdomain" and has_p1_4:
+            add_claim("ACT_NXDOMAIN", "actions", ref_id=str(tickets[0]["ref_id"]) if tickets else None)
+        elif tickets and aduans and has_p1_4:
             add_claim("ACT_MULTIRAIL", "actions", ref_id=str(tickets[0]["ref_id"]))
-        elif evidence.get("isp_blocked") and has_p1_4:
+        elif (evidence.get("isp_blocked") or effect_status == "isp_blocked") and has_p1_4:
             add_claim("ACT_BLOCK", "actions")
+        elif any(t.get("status") == "acked" for t in tickets):
+            acked = next(t for t in tickets if t.get("status") == "acked")
+            add_claim("ACT_ACK", "actions", ref_id=str(acked["ref_id"]))
         elif tickets:
             add_claim("ACT_TICKET", "actions", ref_id=str(tickets[0]["ref_id"]))
         elif aduans:
@@ -439,12 +455,12 @@ def _render_evidence_sections(pdf: _DossierPDF, evidence: dict[str, Any]) -> dic
             ]
         )
 
-    # Deep public paths (only render when claimable .git or .env exposure found)
+    # Deep public paths (only render when claimable DEEP_* exposure found)
     deep = evidence.get("deep_public") or {}
     exposed_deep = [
         (k, v)
         for k, v in deep.items()
-        if k in ("git", "env") and isinstance(v, dict) and v.get("exposed")
+        if k in _DEEP_CLAIM_MAP and isinstance(v, dict) and v.get("exposed")
     ]
     if exposed_deep:
         pdf.add_page()

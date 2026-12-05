@@ -105,6 +105,21 @@ class SubmissionRecord:
     submitted_at: str | None
 
 
+@dataclass(frozen=True)
+class TakedownLogRecord:
+    """Logged abuse report or Komdigi aduan tracking record."""
+
+    id: int
+    seed_domain: str
+    channel: str
+    target: str
+    ref_id: str
+    status: str
+    notes: str | None
+    created_at: str
+    updated_at: str
+
+
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS batches (
     batch_id TEXT PRIMARY KEY,
@@ -195,6 +210,18 @@ CREATE TABLE IF NOT EXISTS dossier_submissions (
     created_at TEXT NOT NULL,
     submitted_at TEXT
 );
+
+CREATE TABLE IF NOT EXISTS takedown_logs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    seed_domain TEXT NOT NULL,
+    channel TEXT NOT NULL,
+    target TEXT NOT NULL,
+    ref_id TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'sent',
+    notes TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
 """
 
 
@@ -238,6 +265,20 @@ def _row_to_submission(row: sqlite3.Row) -> SubmissionRecord:
         pdf_path=row["pdf_path"],
         created_at=str(row["created_at"]),
         submitted_at=row["submitted_at"],
+    )
+
+
+def _row_to_takedown_log(row: sqlite3.Row) -> TakedownLogRecord:
+    return TakedownLogRecord(
+        id=int(row["id"]),
+        seed_domain=str(row["seed_domain"]),
+        channel=str(row["channel"]),
+        target=str(row["target"]),
+        ref_id=str(row["ref_id"]),
+        status=str(row["status"]),
+        notes=row["notes"],
+        created_at=str(row["created_at"]),
+        updated_at=str(row["updated_at"]),
     )
 
 
@@ -1126,3 +1167,54 @@ class Database:
             "full_point_remaining": max(0, 60 - submitted_count),
             "cooldown_seconds_remaining": cooldown_left,
         }
+
+    def record_takedown_log(
+        self,
+        seed_domain: str,
+        *,
+        channel: str,
+        target: str,
+        ref_id: str,
+        status: str = "sent",
+        notes: str | None = None,
+    ) -> int:
+        now = _utc_now()
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO takedown_logs (seed_domain, channel, target, ref_id, status, notes, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (seed_domain.lower().strip(), channel.lower().strip(), target.strip(), ref_id.strip(), status, notes, now, now),
+            )
+            return int(cur.lastrowid or 0)
+
+    def update_takedown_log_status(
+        self, log_id: int, *, status: str, notes: str | None = None
+    ) -> None:
+        now = _utc_now()
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                UPDATE takedown_logs
+                SET status = ?, notes = COALESCE(?, notes), updated_at = ?
+                WHERE id = ?
+                """,
+                (status, notes, now, log_id),
+            )
+            if cur.rowcount == 0:
+                raise KeyError(f"Unknown takedown log id: {log_id}")
+
+    def list_takedown_logs(self, seed_domain: str | None = None, limit: int = 100) -> list[TakedownLogRecord]:
+        with self._connect() as conn:
+            if seed_domain:
+                rows = conn.execute(
+                    "SELECT * FROM takedown_logs WHERE seed_domain = ? ORDER BY id DESC LIMIT ?",
+                    (seed_domain.lower().strip(), limit),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM takedown_logs ORDER BY id DESC LIMIT ?",
+                    (limit,),
+                ).fetchall()
+        return [_row_to_takedown_log(r) for r in rows]

@@ -447,3 +447,25 @@ def test_domain_signals_clusters_and_submission_quota(tmp_path: Path):
     assert quota["submitted_count"] == 1
     assert quota["full_point_remaining"] == 59
     assert 175 <= quota["cooldown_seconds_remaining"] <= 185
+
+    log_id = db.record_takedown_log(
+        "alfa-slot1.xyz",
+        channel="registrar",
+        target="abuse@namecheap.com",
+        ref_id="NC-12345",
+        status="sent",
+        notes="Laporan dikirim via email tim",
+    )
+    db.record_takedown_log(
+        "alfa-slot1.xyz",
+        channel="aduankonten",
+        target="https://aduankonten.id",
+        ref_id="AK-77889",
+        status="sent",
+    )
+    logs = db.list_takedown_logs("alfa-slot1.xyz")
+    assert len(logs) == 2
+    assert {x.ref_id for x in logs} == {"NC-12345", "AK-77889"}
+    db.update_takedown_log_status(log_id, status="acked", notes="Balasan resmi diterima")
+    updated_logs = db.list_takedown_logs("alfa-slot1.xyz")
+    assert any(x.id == log_id and x.status == "acked" for x in updated_logs)

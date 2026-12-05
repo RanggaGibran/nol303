@@ -183,3 +183,43 @@ def test_server_clusters_and_dossier_endpoints(tmp_path: Path):
     mark_sub = client.post(f"/api/dossier/{sub_id}/submitted")
     assert mark_sub.status_code == 200
     assert client.get("/api/clusters").json()["quota"]["submitted_count"] == 1
+
+
+def test_server_takedown_log_and_kit_endpoints(tmp_path: Path):
+    db_path = tmp_path / "srv_td.db"
+    db = Database(db_path)
+    db.init_schema()
+    db.upsert_domain_signal(
+        "takedown1.xyz",
+        seed_url="https://takedown1.xyz",
+        ns_pair="ns1.cloudflare.com,ns2.cloudflare.com",
+        ips=["104.21.1.1"],
+        signals={
+            "registrar": "NameCheap, Inc.",
+            "abuse_email": "abuse@namecheap.com",
+            "payments": {"banks": [{"bank": "BCA", "account": "12345678", "owner": "PT X"}], "ewallets": [], "qris_nmids": [], "va_prefixes": []},
+            "quotes": ["Slot Gacor Maxwin"],
+        },
+    )
+
+    client = TestClient(create_app(db_path))
+    kit_resp = client.post("/api/takedown/kit", json={"seed_domain": "takedown1.xyz", "live_probe": False})
+    assert kit_resp.status_code == 200
+    kit_json = kit_resp.json()
+    assert kit_json["seed_domain"] == "takedown1.xyz"
+    assert any(r["channel"] == "registrar" for r in kit_json["rails"])
+
+    log_resp = client.post(
+        "/api/takedown/log",
+        json={
+            "seed_domain": "takedown1.xyz",
+            "channel": "registrar",
+            "target": "abuse@namecheap.com",
+            "ref_id": "NC-8881",
+            "status": "sent",
+        },
+    )
+    assert log_resp.status_code == 200
+    logs_list = client.get("/api/takedown/logs?seed_domain=takedown1.xyz").json()["logs"]
+    assert len(logs_list) == 1
+    assert logs_list[0]["ref_id"] == "NC-8881"

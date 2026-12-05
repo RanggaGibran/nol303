@@ -123,3 +123,34 @@ def test_build_submission_bundle_skips_ads_redirect_when_decoy_wikipedia(tmp_pat
     res = build_submission_bundle(ev, output_dir=tmp_path / "decoy", submission_id="SUB-DECOY")
     codes = {c["item_code"] for c in res["claims_data"]["claims"]}
     assert "ADS_REDIRECT" not in codes
+
+
+def test_build_submission_bundle_claims_new_deep_items_and_multirail_actions(tmp_path: Path):
+    ev = {
+        "seed_domain": "deep-target.xyz",
+        "category_claim": "judol",
+        "found_at": "2026-12-05T19:30:00+07:00",
+        "http_status": 200,
+        "response_headers": {"server": "nginx"},
+        "a_records": ["1.2.3.4"],
+        "keywords": ["slot", "gacor"],
+        "quotes": ["Slot Gacor Hari Ini"],
+        "deep_public": {
+            "log": {"exposed": True, "url": "https://deep-target.xyz/storage/logs/laravel.log", "status": 200, "excerpt": "production.ERROR"},
+            "dirlist": {"exposed": True, "url": "https://deep-target.xyz/uploads/", "status": 200, "excerpt": "Index of /uploads/"},
+            "sourcemap": {"exposed": True, "url": "https://deep-target.xyz/app.js.map", "status": 200, "excerpt": '{"version":3}'},
+            "sql": {"exposed": True, "url": "https://deep-target.xyz/backup.sql", "status": 200, "excerpt": "CREATE TABLE"},
+            "pma": {"exposed": True, "url": "https://deep-target.xyz/adminer.php", "status": 200, "excerpt": "Adminer"},
+        },
+        "abuse_tickets": [{"target": "Namecheap", "ref_id": "NC-555"}],
+        "aduan_refs": [{"target": "Komdigi", "ref_id": "AK-999"}],
+        "tools_used": ["nol303-probe"],
+        "ai_used": [],
+    }
+    res = build_submission_bundle(ev, output_dir=tmp_path / "deep_out", submission_id="SUB-DEEP")
+    codes = {c["item_code"] for c in res["claims_data"]["claims"]}
+    assert {"DEEP_LOG", "DEEP_DIRLIST", "DEEP_SOURCEMAP", "DEEP_SQL", "DEEP_PMA", "ACT_MULTIRAIL"}.issubset(codes)
+    # Only highest milestone ACT_* should appear (ACT_MULTIRAIL, not both ACT_TICKET and ACT_ADUAN).
+    assert "ACT_TICKET" not in codes
+    assert "ACT_ADUAN" not in codes
+    assert res["capped_score"] == 20

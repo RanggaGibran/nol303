@@ -79,12 +79,28 @@ def test_probe_public_deep_paths_requires_real_signatures_not_soft_404():
             return httpx.Response(200, text="[core]\n\trepositoryformatversion = 0\n")
         if req.url.path == "/.env":
             return httpx.Response(200, text="<html>Soft 404 Slot Page</html>")
+        if req.url.path == "/storage/logs/laravel.log":
+            return httpx.Response(200, text="[2026-12-05 06:58:12] production.ERROR: Bet failed user_id=12")
+        if req.url.path == "/uploads/":
+            return httpx.Response(200, text="<html><title>Index of /uploads/</title><h1>Index of /uploads/</h1></html>")
+        if req.url.path == "/backup.sql":
+            return httpx.Response(200, text="-- MySQL dump 10.13\nCREATE TABLE `users` (`id` int);\n")
+        if req.url.path == "/app.js.map":
+            return httpx.Response(200, text='{"version":3,"sources":["app.ts"],"mappings":"AAAA"}')
+        if req.url.path == "/adminer.php":
+            return httpx.Response(200, text="<html><title>Adminer 4.8</title><form><input name='auth[username]'></form></html>")
         return httpx.Response(404, text="Not Found")
 
+    html = '<html><head><script src="/app.js"></script></head><body>ok</body></html>'
     with httpx.Client(transport=httpx.MockTransport(handler)) as client:
-        res = probe_public_deep_paths("https://target.example", client=client)
+        res = probe_public_deep_paths("https://target.example", html=html, client=client)
     assert res["git"]["exposed"] is True
     assert res["env"]["exposed"] is False
+    assert res["log"]["exposed"] is True
+    assert res["dirlist"]["exposed"] is True
+    assert res["sql"]["exposed"] is True
+    assert res["sourcemap"]["exposed"] is True
+    assert res["pma"]["exposed"] is True
 
 
 def test_collect_seed_evidence_combines_http_doh_rdap_and_signals(tmp_path: Path):
