@@ -3,7 +3,7 @@ from pathlib import Path
 import httpx
 
 from nol303.config import Settings
-from nol303.takedown import build_takedown_kit, check_takedown_effect
+from nol303.takedown import analyze_takedown_candidates, build_takedown_kit, check_takedown_effect
 from nol303.verifier import ProbeTelemetry
 
 
@@ -111,3 +111,52 @@ def test_check_takedown_effect_detects_nxdomain_isp_block_and_active():
         res_blk = check_takedown_effect("blocked.example", settings=Settings(), http_client=client, probe_runner=probe_blocked)
     assert res_blk["effect_status"] == "isp_blocked"
     assert res_blk["suggested_item_code"] == "ACT_BLOCK"
+
+
+def test_analysis_ranks_payment_and_domain_weakness_and_flags_cloudflare():
+    ev = {
+        "seed_domain": "bosgacor-sultan.com",
+        "found_at": "2026-12-06T09:00:00+07:00",
+        "http_status": 200,
+        "a_records": ["104.21.41.171"],
+        "ns_records": ["arturo.ns.cloudflare.com", "kristina.ns.cloudflare.com"],
+        "response_headers": {"server": "cloudflare", "cf-ray": "abc123-SIN"},
+        "registrar": "NameCheap, Inc.",
+        "abuse_email": "abuse@namecheap.com",
+        "quotes": ["Slot Gacor Maxwin Tiap Hari", "Deposit via QRIS Instan"],
+        "mirror_domains": ["bosgacor.tech", "bosgacor-max.win"],
+        "payments": {
+            "banks": [
+                {"bank": "BCA", "account": "7390118842", "owner": "PT Contoh"},
+                {"bank": "BRI", "account": "5201123456", "owner": "PT Contoh"},
+            ],
+            "ewallets": [{"provider": "DANA", "number": "081288991122", "owner": "BOSGACOR"}],
+            "qris_nmids": ["ID2024000111222"],
+            "va_prefixes": ["3901"],
+        },
+        "deep_public": {"git": {"exposed": True, "url": "https://bosgacor-sultan.com/.git/config"}},
+    }
+    kit = build_takedown_kit(ev)
+    analysis = kit["analysis"]
+    ranked = analysis["ranked_rails"]
+    rails = [c["rail"] for c in ranked]
+    assert rails[0] == "payment_gateway"
+    assert "registrar" in rails and "cekrekening" in rails and "cloudflare" in rails
+    assert [c["weakness_rank"] for c in ranked] == list(range(1, len(ranked) + 1))
+    reg = next(c for c in ranked if c["rail"] == "registrar")
+    assert any("unsweepable" in r or "bocor" in r for r in reg["reasons"])
+    cf = next(c for c in ranked if c["rail"] == "cloudflare")
+    assert cf["reasons"]
+    tg = analysis["targets"]
+    assert tg["abuse_email"] == "abuse@namecheap.com"
+    assert tg["network_owner"] == "cloudflare"
+    assert tg["unique_pay_accounts"] == 3
+    assert "ekor uang" in kit["headline"]
+
+
+def test_analysis_without_active_evidence_still_returns_clean_structure():
+    kit = build_takedown_kit({"seed_domain": "quiet.example"})
+    analysis = kit["analysis"]
+    assert analysis["targets"]["abuse_email"] == "-"
+    assert isinstance(analysis["ranked_rails"], list)
+    assert analysis["headline"]

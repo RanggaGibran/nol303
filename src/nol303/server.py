@@ -658,6 +658,39 @@ _INDEX_HTML = """<!doctype html>
         });
         kitBox.replaceChildren();
         statusBox.textContent = `Draf siap untuk ${res.seed_domain} (${(res.cluster_members || []).length} domain klaster, ${(res.rails || []).length} kanal resmi).`;
+        const analysis = res.analysis || {};
+        if (analysis.headline) {
+          const weak = document.createElement("div");
+          weak.style.cssText = "border: 1px solid rgba(220,38,38,0.5); border-radius: 8px; padding: 10px; margin-bottom: 12px;";
+          const weakHead = document.createElement("div");
+          weakHead.style.cssText = "font-weight: 600; margin-bottom: 6px;";
+          weakHead.textContent = "Prioritas Titik Lemah (heuristik)";
+          weak.appendChild(weakHead);
+          const weakLine = document.createElement("div");
+          weakLine.style.cssText = "font-size: 13px; margin-bottom: 6px;";
+          weakLine.textContent = analysis.headline;
+          weak.appendChild(weakLine);
+          for (const cand of (analysis.ranked_rails || [])) {
+            const row = document.createElement("div");
+            row.style.cssText = "font-size: 12px; margin: 4px 0 0 0;";
+            const title = document.createElement("div");
+            title.textContent = `${cand.weakness_rank}. [${cand.rail}] skor ${cand.raw_score} - ${cand.summary}`;
+            row.appendChild(title);
+            const act = document.createElement("div");
+            act.className = "muted";
+            act.textContent = `Aksi: ${cand.action}`;
+            row.appendChild(act);
+            for (const reason of (cand.reasons || [])) {
+              const li = document.createElement("div");
+              li.className = "muted";
+              li.style.paddingLeft = "12px";
+              li.textContent = `- ${reason}`;
+              row.appendChild(li);
+            }
+            weak.appendChild(row);
+          }
+          kitBox.appendChild(weak);
+        }
         for (const rail of (res.rails || [])) {
           const box = document.createElement("div");
           box.style.cssText = "border: 1px solid rgba(128,128,128,0.35); border-radius: 8px; padding: 10px; margin-bottom: 10px;";

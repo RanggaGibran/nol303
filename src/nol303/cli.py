@@ -377,6 +377,17 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(kit, ensure_ascii=False, indent=2))
         else:
             print(f"seed_domain: {kit['seed_domain']} (cluster_domains={len(kit['cluster_members'])})")
+            analysis = kit.get("analysis") or {}
+            if analysis:
+                print(f"\n### Titik Lemah Prioritas ###\n{analysis.get('headline', '')}")
+                for cand in analysis.get("ranked_rails") or []:
+                    print(
+                        f"  {cand['weakness_rank']}. [{cand['rail']}] score={cand['raw_score']} "
+                        f"-> {cand['summary']}"
+                    )
+                    print(f"     Aksi: {cand['action']}")
+                    for reason in cand.get("reasons") or []:
+                        print(f"     - {reason}")
             for rail in kit["rails"]:
                 print(f"\n=== [{rail['channel']}] {rail['title']} ===")
                 print(f"To: {rail['to']}")

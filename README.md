@@ -64,6 +64,17 @@ systemctl --user daemon-reload
 systemctl --user enable --now nol303-auto nol303-serve
 ```
 
+## Takedown
+
+Modul takedown menyusun draf laporan resmi dan memberi ranking titik lemah operator (jalur uang, kontrol
+domain, origin, blokir ISP). Lihat playbook lengkap di `docs/TAKEDOWN.md`.
+
+```bash
+.venv/bin/nol303 takedown-kit <domain> --live
+.venv/bin/nol303 takedown-log <domain> --channel registrar --target "<Registrar>" --ref-id "<TIKET>"
+.venv/bin/nol303 takedown-check <domain> --json
+```
+
 ## Menjalankan Test
 
 ```bash

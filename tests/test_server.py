@@ -208,6 +208,8 @@ def test_server_takedown_log_and_kit_endpoints(tmp_path: Path):
     kit_json = kit_resp.json()
     assert kit_json["seed_domain"] == "takedown1.xyz"
     assert any(r["channel"] == "registrar" for r in kit_json["rails"])
+    assert kit_json["analysis"]["targets"]["abuse_email"] == "abuse@namecheap.com"
+    assert any(c["rail"] == "registrar" for c in kit_json["analysis"]["ranked_rails"])
 
     log_resp = client.post(
         "/api/takedown/log",

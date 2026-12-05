@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 from urllib.parse import quote
@@ -13,6 +14,73 @@ from nol303.storage import ClusterRecord, Database
 from nol303.verifier import ProbeTelemetry, is_isp_block_page, run_probe_binary
 
 _WIB = timezone(timedelta(hours=7))
+
+_NS_OPERATOR_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\.ns\.cloudflare\.com$|^[a-z-]+\.ns\.cloudflare\.com$"), "Cloudflare"),
+    (re.compile(r"\.domaincontrol\.com$"), "GoDaddy"),
+    (re.compile(r"\.registrar-servers\.com$"), "Namecheap"),
+    (re.compile(r"\.hichina\.com$"), "Alibaba Cloud (Aliyun)"),
+    (re.compile(r"\.awsdns-[0-9]+\.(com|net|org|co\.uk)$"), "AWS Route 53"),
+    (re.compile(r"\.digitalocean\.com$"), "DigitalOcean"),
+    (re.compile(r"\.hetzner\.(com|de)$"), "Hetzner"),
+    (re.compile(r"\.linode\.com$"), "Akamai Linode"),
+    (re.compile(r"\.vultr\.com$"), "Vultr"),
+    (re.compile(r"\.ovh\.(net|com)$"), "OVH"),
+    (re.compile(r"\.gandi\.net$"), "Gandi"),
+    (re.compile(r"\.porkbun\.com$"), "Porkbun"),
+    (re.compile(r"\.wixdns\.net$|\.squarespace\.com$"), "Wix / Squarespace"),
+    (re.compile(r"\.vercel-dns\.com$"), "Vercel"),
+    (re.compile(r"\.nsone\.net$"), "NS1"),
+    (re.compile(r"\.dnsmadeeasy\.com$"), "DNS Made Easy"),
+    (re.compile(r"\.ultradns\.(net|com)$"), "UltraDNS"),
+    (re.compile(r"\.id$"), "Reseller NS .id (PANDI)"),
+)
+
+_RAIL_PROFILE: dict[str, dict[str, object]] = {
+    "registrar": {"base": 4.5, "effort": 1, "latency_days": 5, "operator_pain": 4},
+    "cloudflare": {"base": 3.0, "effort": 2, "latency_days": 7, "operator_pain": 3},
+    "aduankonten": {"base": 4.0, "effort": 2, "latency_days": 5, "operator_pain": 4},
+    "cekrekening": {"base": 5.0, "effort": 2, "latency_days": 7, "operator_pain": 5},
+    "hosting": {"base": 5.5, "effort": 2, "latency_days": 2, "operator_pain": 5},
+    "payment_gateway": {"base": 6.0, "effort": 3, "latency_days": 3, "operator_pain": 5},
+}
+
+_PAYMENT_GATEWAYS: tuple[tuple[str, str], ...] = (
+    ("xendit", "https://www.xendit.co/en/contact-us/"),
+    ("midtrans", "https://midtrans.com/kontak"),
+    ("nicepay", "https://www.nicepay.co.id/"),
+    ("duitku", "https://duitku.com/contact-us/"),
+    ("tripay", "https://tripay.co.id/"),
+    ("ipaymu", "https://ipaymu.com/"),
+    ("oy!", "https://www.oyindonesia.com/"),
+)
+
+_BIG_REGISTRARS: tuple[str, ...] = (
+    "namecheap",
+    "godaddy",
+    "name.com",
+    "gandi",
+    "porkbun",
+    "alibaba",
+    "aliyun",
+    "cloudflare",
+    "tucows",
+    "dynadot",
+    "enom",
+)
+
+_CDN_OWNER_MAP: dict[str, tuple[str, ...]] = {
+    "google": ("1.32.0", "34.", "35.", "104.196", "104.197", "104.198", "130.211", "142.250", "142.251", "172.217"),
+    "aws": ("3.", "13.", "15.", "18.", "52.", "54.", "35.180", "99.84"),
+    "cloudflare": ("104.16", "104.17", "104.18", "104.19", "104.2", "104.21", "104.22", "104.23", "104.24", "104.25", "104.26", "104.27", "172.64", "172.66", "172.67", "172.68", "172.69", "172.70", "172.71", "188.114", "162.158", "162.159", "173.245", "103.21", "103.22", "103.31", "197.234", "198.41"),
+    "digitalocean": ("138.197", "143.198", "159.65", "159.89", "161.35", "164.90", "165.227", "167.71", "167.172", "167.99", "174.138", "178.62", "178.128", "188.166", "206.189", "209.97"),
+    "hetzner": ("5.9.", "65.108", "65.109", "78.46", "88.99", "116.202", "116.203", "128.140", "136.243", "138.201", "142.132", "144.76", "148.251", "159.69", "167.235", "168.119", "176.9.", "178.63", "188.40", "213.239"),
+    "vultr": ("45.32", "45.76", "45.77", "64.176", "66.42", "95.179", "108.160", "136.244", "139.180", "141.164", "144.202", "149.28", "155.138", "167.179", "173.199", "207.246", "216.128"),
+    "linode": ("45.33", "45.56", "45.79", "45.118", "50.116", "66.228", "69.164", "72.14", "96.126", "139.144", "139.162", "170.187", "172.104", "172.105", "173.230", "173.255", "192.155", "198.58"),
+    "contabo": ("5.189", "38.242", "62.171", "144.91", "161.97", "173.212", "194.164", "207.180", "213.136"),
+    "hostinger": ("31.220", "31.170", "145.14", "153.92", "156.67", "191.96"),
+}
+
 
 
 def _uses_cloudflare(evidence: dict[str, Any]) -> bool:
@@ -47,6 +115,284 @@ def build_cached_evidence(db: Database, seed_domain_or_url: str) -> dict[str, An
         "payments": dict(extras.get("payments") or {}) if isinstance(extras.get("payments"), dict) else {},
         "mirror_domains": list(sig.mirror_domains) if sig else [],
         "cluster": cluster,
+    }
+
+
+def _normalize_ips(evidence: dict[str, Any]) -> list[str]:
+    raw = list(evidence.get("a_records") or [])
+    tel_ips = evidence.get("system_ips") or []
+    raw.extend(str(ip) for ip in tel_ips)
+    out: list[str] = []
+    for ip in raw:
+        clean = str(ip).strip()
+        if clean and clean not in out:
+            out.append(clean)
+    return out
+
+
+def _detect_network_owner(evidence: dict[str, Any], ips: list[str]) -> str:
+    headers = {str(k).lower(): str(v).lower() for k, v in (evidence.get("response_headers") or {}).items()}
+    if "cf-ray" in headers or "cloudflare" in headers.get("server", ""):
+        return "cloudflare"
+    for ip in ips:
+        for owner, prefixes in _CDN_OWNER_MAP.items():
+            if any(ip == p or ip.startswith(p) for p in prefixes):
+                return owner
+    return ""
+
+
+def _detect_nameserver_operator(ns_records: list[str]) -> str:
+    for raw in ns_records:
+        host = raw.lower().strip().rstrip(".")
+        if not host:
+            continue
+        for pattern, label in _NS_OPERATOR_PATTERNS:
+            if pattern.search(host):
+                return label
+    return ""
+
+
+def _detect_payment_rails(evidence: dict[str, Any]) -> list[str]:
+    payments = evidence.get("payments") or {}
+    rails: list[str] = []
+    if payments.get("banks"):
+        rails.append("Transfer Bank")
+    if payments.get("ewallets"):
+        rails.append("E-Wallet")
+    if payments.get("qris_nmids"):
+        rails.append("QRIS")
+    if payments.get("va_prefixes"):
+        rails.append("Virtual Account")
+    blob = " ".join(
+        [
+            str(evidence.get("title") or ""),
+            str(evidence.get("meta_desc") or ""),
+            " ".join(str(x) for x in (evidence.get("keywords") or [])),
+            " ".join(str(x) for x in (evidence.get("quotes") or [])),
+        ]
+    ).lower()
+    for gateway, _ in _PAYMENT_GATEWAYS:
+        if gateway.strip("!").lower() in blob and gateway not in rails:
+            rails.append(gateway)
+    return rails
+
+
+def _count_unique_bank_accounts(evidence: dict[str, Any]) -> int:
+    payments = evidence.get("payments") or {}
+    accounts = {(str(b.get("bank")), str(b.get("account"))) for b in payments.get("banks") or []}
+    accounts |= {(str(e.get("provider")), str(e.get("number"))) for e in payments.get("ewallets") or []}
+    return len(accounts)
+
+
+def _rail(candidate: list[dict[str, Any]], profile_key: str, score: float, summary: str, reasons: list[str], action: str) -> None:
+    base = float(_RAIL_PROFILE[profile_key]["base"])
+    candidate.append(
+        {
+            "rail": profile_key,
+            "raw_score": round(base + score, 2),
+            "summary": summary,
+            "reasons": [r for r in reasons if r],
+            "action": action,
+        }
+    )
+
+
+def analyze_takedown_candidates(
+    evidence: dict[str, Any],
+    kit: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Rank takedown channels by where the operator is weakest (cheapest to prove, costliest to ignore).
+
+    Heuristic only. Every signal here is derived from passive public evidence already in the dossier; the
+    scores are a prioritization aid for the team, never a claim submitted to the jury by itself.
+    """
+    kit = kit or build_takedown_kit(evidence)
+    channels = {str(r.get("channel")): r for r in kit.get("rails") or []}
+    ips = _normalize_ips(evidence)
+    ns_owner = _detect_nameserver_operator(list(evidence.get("ns_records") or []))
+    network_owner = _detect_network_owner(evidence, ips)
+    payments = evidence.get("payments") or {}
+    pay_rails = _detect_payment_rails(evidence)
+    unique_accounts = _count_unique_bank_accounts(evidence)
+    deep = evidence.get("deep_public") or {}
+    exposed_paths = [
+        str(info.get("url"))
+        for k, info in deep.items()
+        if k not in ("sitemap", "dirlist") and isinstance(info, dict) and info.get("exposed") and info.get("url")
+    ]
+    cluster = evidence.get("cluster")
+    members = list(cluster.members) if isinstance(cluster, ClusterRecord) else list(kit.get("cluster_members") or [])
+    cluster_size = len(set(members))
+    registrar = str(evidence.get("registrar") or "").strip()
+    abuse_email = str(evidence.get("abuse_email") or "").strip()
+    behind_cloudflare = network_owner == "cloudflare"
+
+    candidates: list[dict[str, Any]] = []
+
+    if "registrar" in channels:
+        reasons: list[str] = []
+        score = 0.0
+        if abuse_email:
+            reasons.append("Email abuse resmi tersedia langsung dari RDAP, tanpa akun portal.")
+            score += 0.4
+        if registrar and any(b in registrar.lower() for b in _BIG_REGISTRARS):
+            reasons.append(f"Registrar enterprise ({registrar}) punya kebijakan AUP tertulis dan SLA tiket.")
+            score += 0.3
+        if exposed_paths:
+            reasons.append(f"Bukti technical unsweepable: {len(exposed_paths)} jalur publik bocor (mis. .git/.env).")
+            score += 0.6
+        if cluster_size >= 3:
+            reasons.append(f"Pelanggaran sistematis lintas klaster {cluster_size} domain, bukan domain satupan.")
+            score += 0.4
+        if behind_cloudflare:
+            score -= 1.0
+            reasons.append("Namespace di belakang Cloudflare: suspensi registrar efektif, tapi CDN proxy bisa tetap hidup.")
+        if not evidence.get("ns_records"):
+            reasons.append("Menunggu kalibrasi: NS belum terpetakan, pantau respons DNS untuk konfirmasi tindakan.")
+        _rail(
+            candidates,
+            "registrar",
+            score,
+            f"Abuse desk registrar {registrar or '(?)'}",
+            reasons,
+            "Kirim email abuse sebelum jam kerja WIB (rantai eskalasi lebih cepat) dan simpan nomor tiket.",
+        )
+
+    if "cloudflare" in channels or behind_cloudflare:
+        reasons = ["Cloudflare hanya produsen proxy: takedown penuh butuh origin action (registrar / aduan / hosting)."]
+        score = 0.0
+        if ns_owner == "Cloudflare" and network_owner == "cloudflare":
+            score += 0.2
+            reasons.append("Konfirmasi ganda: NS dan respons edge sama-sama Cloudflare.")
+        if exposed_paths:
+            score += 0.3
+            reasons.append("Konten ilegal belum di-cache: origin override masih murni milik operator asli.")
+        _rail(
+            candidates,
+            "cloudflare",
+            score,
+            "Cloudflare Trust & Safety",
+            reasons,
+            "Pakai sebagai pelengkap; jangan andalkan sebagai satu-satunya kanal penutup.",
+        )
+
+    if "aduankonten" in channels:
+        reasons = ["Kanal domestik Komdigi: alamat CTRL+F per ISP Indonesia tercatat resmi."]
+        score = 0.0
+        if cluster_size >= 10:
+            reasons.append(f"Klaster {cluster_size} domain cocok dibuka sebagai satu laporan agregat.")
+            score += 0.5
+        if not behind_cloudflare:
+            reasons.append("Origin tanpa shield CDN besar: lebih mudah diverifikasi petugas.")
+            score += 0.3
+        else:
+            score -= 0.3
+            reasons.append("Seluruh klaster di depan Cloudflare: butuh keputusan origin di sisi ISP.")
+        _rail(
+            candidates,
+            "aduankonten",
+            score,
+            "Portal Aduan Konten Kemkomdigi",
+            reasons,
+            "Kirim laporan agar blokir ISP mulai bergulir meski takedown origin belum selesai.",
+        )
+
+    if "cekrekening" in channels:
+        reasons = [f"{len(pay_rails)} jenis kanal bayar terpampang publik ({', '.join(pay_rails)})."]
+        score = 0.0
+        if unique_accounts >= 2:
+            reasons.append(f"{unique_accounts} rekening penerima unik: operator tidak bisa bebas mengganti lagi.")
+            score += 0.5
+        if payments.get("qris_nmids"):
+            reasons.append("QRIS punya NMID tunggal: satu resi NMID cukup mematikan channel QRIS.")
+            score += 0.3
+        if payments.get("va_prefixes"):
+            reasons.append(f"Prefix VA {', '.join(payments['va_prefixes'])} memetakan ke bank penyeleggara deposito.")
+            score += 0.2
+        _rail(
+            candidates,
+            "cekrekening",
+            score,
+            "Cekrekening.id (Rekening/Dompet Deposit)",
+            reasons,
+            "Laporkan semua rekening unik sekaligus; ini titik ekor dari seluruh klaster.",
+        )
+
+    if network_owner and network_owner != "cloudflare":
+        reasons = [f"Origin IP {ips[0] if ips else '-'} milik {network_owner}."]
+        score = 0.0
+        if exposed_paths:
+            score += 0.6
+            reasons.append("Konfigurasi origin setengah beres: tim abuse hosting bisa memverifikasi tanpa menebak.")
+        _rail(
+            candidates,
+            "hosting",
+            score,
+            f"Abuse hosting origin {network_owner}",
+            reasons,
+            "Buka tiket hosting abuse; respons biasanya lebih cepat daripada jalur registrar.",
+        )
+
+    if payments.get("va_prefixes") or any("xendit" in r.lower() or "midtrans" in r.lower() for r in pay_rails):
+        reasons = ["Gateway pembayaran menerima aliran dana dari entitas yang diawasi regulator (OJK)."]
+        score = 0.0
+        if payments.get("va_prefixes"):
+            score += 0.5
+            reasons.append(f"Prefix VA {', '.join(payments['va_prefixes'])} menunjukkan jalur sattlemen gateway.")
+        if cluster_size >= 3:
+            score += 0.4
+            reasons.append(f"Klaster {cluster_size} domain berbagi rekening: motif fraud konsisten untuk KYC review.")
+        _rail(
+            candidates,
+            "payment_gateway",
+            score,
+            "Payment Gateway / PSP",
+            reasons,
+            "Ajukan review merchant lewat gateway; usir operator dari jalur uang, bukan hanya dari DOM.",
+        )
+
+    base_order = {k: float(v["base"]) for k, v in _RAIL_PROFILE.items()}
+    ranked = sorted(
+        candidates,
+        key=lambda c: (float(c["raw_score"]), base_order.get(str(c["rail"]), 0.0)),
+        reverse=True,
+    )
+    for idx, cand in enumerate(ranked, start=1):
+        cand["weakness_rank"] = idx
+
+    targets = {
+        "registrar": registrar or "-",
+        "ns_operator": ns_owner or "-",
+        "network_owner": network_owner or "-",
+        "abuse_email": abuse_email or "-",
+        "nameservers": list(evidence.get("ns_records") or []),
+        "origin_ips": ips,
+        "payment_rails": pay_rails,
+        "unique_pay_accounts": unique_accounts,
+        "qris_nmids": list(payments.get("qris_nmids") or []),
+        "exposed_paths": exposed_paths,
+        "cluster_size": cluster_size,
+    }
+    primary = ranked[0] if ranked else None
+    if not primary:
+        headline = "Belum ada sinyal yang cukup di cache; jalankan takedown-kit --live untuk mengumpulkan bukti."
+    elif primary["rail"] == "payment_gateway":
+        headline = f"Titik lemah utama: ekor uang ({primary['summary']}). Serang jalur pembayaran sambil paralel ke registrar."
+    elif primary["rail"] == "registrar" and abuse_email:
+        headline = f"Titik lemah utama: kontrol domain ({primary['summary']}). Jalur paling cepat dipicu sekarang."
+    elif primary["rail"] == "cekrekening":
+        headline = f"Titik lemah utama: aliran dana publik ({primary['summary']})."
+    else:
+        headline = f"Titik lemah utama: {primary['summary']}."
+
+    return {
+        "headline": headline,
+        "targets": targets,
+        "ranked_rails": ranked,
+        "notes": [
+            "Skor bersifat heuristik dari bukti publik pasif; jangan ubah menjadi klaim tanpa ref_id.",
+            "Eskalasi berlapis (registrar -> CDN -> gateway/hosting) lebih tahan tarik-ulur daripada satu email.",
+        ],
     }
 
 
@@ -199,12 +545,16 @@ def build_takedown_kit(
             }
         )
 
-    return {
+    kit: dict[str, Any] = {
         "seed_domain": seed,
         "found_at": found_at,
         "cluster_members": cluster_members,
         "rails": rails,
     }
+    analysis = analyze_takedown_candidates(evidence, kit)
+    kit["analysis"] = analysis
+    kit["headline"] = analysis["headline"]
+    return kit
 
 
 def check_takedown_effect(
