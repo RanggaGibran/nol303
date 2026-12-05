@@ -15,6 +15,7 @@ from bs4 import BeautifulSoup
 from PIL import Image, ImageDraw, ImageFont
 
 from nol303.config import Settings
+from nol303.investigation import deep_extra_checks, detect_network_owner, investigate_site, netra_attestation
 from nol303.normalizer import InvalidURLError, extract_root_domain, normalize_seed_domain, normalize_url
 from nol303.storage import ClusterRecord, Database
 from nol303.verifier import PUBLIC_SHORTENERS, ProbeTelemetry, _JUDOL_CORE, is_non_page_asset_url, run_probe_binary
@@ -451,6 +452,7 @@ def _probe_first_exposed(
     validator: Callable[[str], bool],
     http_client: httpx.Client,
     timeout: float,
+    validators: Callable[[str, str], bool] | None = None,
 ) -> dict[str, object]:
     last_url = urljoin(base_url, paths[0]) if paths else base_url
     last_status = 0
@@ -461,7 +463,8 @@ def _probe_first_exposed(
             resp = http_client.get(target, timeout=timeout)
             last_status = resp.status_code
             body = resp.text[:4096]
-            if resp.status_code == 200 and validator(body):
+            matched = validators is not None and validators(target, body)
+            if resp.status_code == 200 and (matched or validator(body)):
                 return {"url": target, "status": 200, "exposed": True, "excerpt": body[:400]}
         except httpx.HTTPError:
             continue
@@ -493,6 +496,8 @@ def probe_public_deep_paths(
     html: str = "",
     client: httpx.Client | None = None,
     timeout: float = 6.0,
+    extra_checks: dict[str, tuple[tuple[str, ...], Callable[[str], bool]]] | None = None,
+    extra_validators: dict[str, Callable[[str, str], bool]] | None = None,
 ) -> dict[str, dict[str, object]]:
     """Perform read-only public HTTP GET checks for accidental config, log, dump, dirlist, or sourcemap leaks."""
     owns = client is None
@@ -533,11 +538,22 @@ def probe_public_deep_paths(
             sourcemap_urls,
             lambda b: '"version"' in b and '"mappings"' in b and "<html" not in b.lower(),
         )
+    combined_keys = set(checks) | set(extra_checks or {})
+    per_url_validators = {k: v for k, v in (extra_validators or {}).items() if k in combined_keys}
+    if extra_checks:
+        checks.update(extra_checks)
 
     out: dict[str, dict[str, object]] = {}
     try:
         for name, (paths, validator) in checks.items():
-            out[name] = _probe_first_exposed(base_url, paths, validator, http_client, timeout)
+            out[name] = _probe_first_exposed(
+                base_url,
+                paths,
+                validator,
+                http_client,
+                timeout,
+                validators=per_url_validators.get(name),
+            )
         return out
     finally:
         if owns:
@@ -762,7 +778,27 @@ def collect_seed_evidence(
         rdap = query_rdap(root, client=client)
         sans = query_crtsh_sans(seed_host, client=client)
         urlscan_link = query_urlscan_permalink(seed_host, client=client)
-        deep_public = probe_public_deep_paths(target_url, html=html, client=client)
+        deep_public = probe_public_deep_paths(
+            target_url,
+            html=html,
+            client=client,
+            extra_checks=deep_extra_checks(),
+        )
+
+        page_lang = _detect_page_lang(html)
+        owner_label = _network_owner_label(resp_headers, a_records)
+        investigation = investigate_site(
+            target_url,
+            html,
+            response_headers=resp_headers,
+            deep_public=deep_public,
+            client=client,
+            timeout=settings.http_timeout,
+            page_lang=page_lang,
+            legal_claims=list(intel["legal_claims"]),
+            cms_hints=list(intel["cms_hints"]),
+            network_owner=owner_label,
+        )
 
         screenshots: dict[str, str] = {}
         if take_screenshots and out_dir is not None and settings.chromium_bin is not None:
@@ -805,6 +841,7 @@ def collect_seed_evidence(
                     "urlscan_permalink": urlscan_link or "",
                     "quotes": intel["quotes"],
                     "deep_public": deep_public,
+                    "investigation": _investigation_snapshot(investigation),
                 },
             )
             merged_tickets = list(abuse_tickets or [])
@@ -864,11 +901,12 @@ def collect_seed_evidence(
             "payments": intel["payments"],
             "legal_claims": intel["legal_claims"],
             "deep_public": deep_public,
+            "investigation": investigation,
             "isp_blocked": bool(tel.isp_dns_mismatch) if tel else False,
             "screenshots": screenshots,
             "cluster": cluster,
             "tools_used": _used_tools_list(tel is not None, urlscan_link, sans, screenshots),
-            "ai_used": [],
+            "ai_used": [attestation] if (attestation := netra_attestation(settings)) else [],
             "abuse_tickets": merged_tickets,
             "aduan_refs": merged_aduans,
             "effect_status": effect_status,
@@ -877,6 +915,42 @@ def collect_seed_evidence(
     finally:
         if owns:
             client.close()
+
+
+def _investigation_snapshot(investigation: dict[str, object]) -> dict[str, object]:
+    """Keep only the small, cached-friendly parts of an investigation result for offline kits."""
+    identity = dict(investigation.get("identity") or {}) if isinstance(investigation.get("identity"), dict) else {}
+    legal = dict(investigation.get("legal_inconsistency") or {}) if isinstance(investigation.get("legal_inconsistency"), dict) else {}
+    readable = list(investigation.get("readable_records") or [])
+    return {
+        "identity": identity,
+        "legal_inconsistency": legal,
+        "readable_records": readable,
+    }
+
+
+def _detect_page_lang(html: str) -> str:
+    if not html:
+        return ""
+    soup = BeautifulSoup(html, "html.parser")
+    root = soup.find("html")
+    if root is not None and root.get("lang"):
+        return str(root["lang"]).strip().lower()
+    meta = soup.find("meta", attrs={"http-equiv": re.compile(r"^content-language$", re.I)})
+    if meta is not None and meta.get("content"):
+        return str(meta["content"]).strip().lower()
+    lowered = html.lower()
+    if any(k in lowered for k in ("deposit", "situs", "pasaran", "daftar")):
+        return "id"
+    return ""
+
+
+def _network_owner_label(response_headers: dict[str, str], a_records: list[str]) -> str:
+    try:
+        owner = detect_network_owner(response_headers, list(a_records))
+    except Exception:
+        return ""
+    return owner.capitalize() if owner else ""
 
 
 def _merge_payments(base: dict[str, object], extra: dict[str, object]) -> dict[str, object]:

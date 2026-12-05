@@ -9,6 +9,7 @@ import httpx
 
 from nol303.config import Settings
 from nol303.evidence import query_doh_records
+from nol303.investigation import detect_network_owner
 from nol303.normalizer import extract_root_domain, normalize_seed_domain
 from nol303.storage import ClusterRecord, Database
 from nol303.verifier import ProbeTelemetry, is_isp_block_page, run_probe_binary
@@ -69,20 +70,6 @@ _BIG_REGISTRARS: tuple[str, ...] = (
     "enom",
 )
 
-_CDN_OWNER_MAP: dict[str, tuple[str, ...]] = {
-    "google": ("1.32.0", "34.", "35.", "104.196", "104.197", "104.198", "130.211", "142.250", "142.251", "172.217"),
-    "aws": ("3.", "13.", "15.", "18.", "52.", "54.", "35.180", "99.84"),
-    "cloudflare": ("104.16", "104.17", "104.18", "104.19", "104.2", "104.21", "104.22", "104.23", "104.24", "104.25", "104.26", "104.27", "172.64", "172.66", "172.67", "172.68", "172.69", "172.70", "172.71", "188.114", "162.158", "162.159", "173.245", "103.21", "103.22", "103.31", "197.234", "198.41"),
-    "digitalocean": ("138.197", "143.198", "159.65", "159.89", "161.35", "164.90", "165.227", "167.71", "167.172", "167.99", "174.138", "178.62", "178.128", "188.166", "206.189", "209.97"),
-    "hetzner": ("5.9.", "65.108", "65.109", "78.46", "88.99", "116.202", "116.203", "128.140", "136.243", "138.201", "142.132", "144.76", "148.251", "159.69", "167.235", "168.119", "176.9.", "178.63", "188.40", "213.239"),
-    "vultr": ("45.32", "45.76", "45.77", "64.176", "66.42", "95.179", "108.160", "136.244", "139.180", "141.164", "144.202", "149.28", "155.138", "167.179", "173.199", "207.246", "216.128"),
-    "linode": ("45.33", "45.56", "45.79", "45.118", "50.116", "66.228", "69.164", "72.14", "96.126", "139.144", "139.162", "170.187", "172.104", "172.105", "173.230", "173.255", "192.155", "198.58"),
-    "contabo": ("5.189", "38.242", "62.171", "144.91", "161.97", "173.212", "194.164", "207.180", "213.136"),
-    "hostinger": ("31.220", "31.170", "145.14", "153.92", "156.67", "191.96"),
-}
-
-
-
 def _uses_cloudflare(evidence: dict[str, Any]) -> bool:
     ns = " ".join(evidence.get("ns_records") or []).lower()
     headers = evidence.get("response_headers") or {}
@@ -114,6 +101,7 @@ def build_cached_evidence(db: Database, seed_domain_or_url: str) -> dict[str, An
         "deep_public": dict(extras.get("deep_public") or {}) if isinstance(extras.get("deep_public"), dict) else {},
         "payments": dict(extras.get("payments") or {}) if isinstance(extras.get("payments"), dict) else {},
         "mirror_domains": list(sig.mirror_domains) if sig else [],
+        "investigation": dict(extras.get("investigation") or {}) if isinstance(extras.get("investigation"), dict) else {},
         "cluster": cluster,
     }
 
@@ -131,14 +119,7 @@ def _normalize_ips(evidence: dict[str, Any]) -> list[str]:
 
 
 def _detect_network_owner(evidence: dict[str, Any], ips: list[str]) -> str:
-    headers = {str(k).lower(): str(v).lower() for k, v in (evidence.get("response_headers") or {}).items()}
-    if "cf-ray" in headers or "cloudflare" in headers.get("server", ""):
-        return "cloudflare"
-    for ip in ips:
-        for owner, prefixes in _CDN_OWNER_MAP.items():
-            if any(ip == p or ip.startswith(p) for p in prefixes):
-                return owner
-    return ""
+    return detect_network_owner(dict(evidence.get("response_headers") or {}), ips)
 
 
 def _detect_nameserver_operator(ns_records: list[str]) -> str:
@@ -551,6 +532,9 @@ def build_takedown_kit(
         "cluster_members": cluster_members,
         "rails": rails,
     }
+    investigation = evidence.get("investigation")
+    if isinstance(investigation, dict) and investigation:
+        kit["investigation"] = investigation
     analysis = analyze_takedown_candidates(evidence, kit)
     kit["analysis"] = analysis
     kit["headline"] = analysis["headline"]

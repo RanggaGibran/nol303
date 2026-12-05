@@ -220,6 +220,14 @@ _DEEP_CLAIM_MAP = {
     "sql": "DEEP_SQL",
 }
 
+# Internal tools and data readers proved during the live investigation.
+_INVESTIGATION_CLAIM_MAP: dict[str, str] = {
+    "adminer": "DEEP_PMA",
+    "phpmyadmin": "DEEP_PMA",
+    "laravel": "DEEP_SOURCE",
+    "debugbar": "DEEP_SOURCE",
+}
+
 
 def _derive_claims(
     evidence: dict[str, Any],
@@ -304,6 +312,23 @@ def _derive_claims(
         for key, code in _DEEP_CLAIM_MAP.items():
             if isinstance(deep.get(key), dict) and deep[key].get("exposed"):
                 add_claim(code, "deep")
+
+    investigation = evidence.get("investigation") or {}
+    internal = investigation.get("internal_data") or {}
+    if "deep" in pages:
+        for engine in internal:
+            code = _INVESTIGATION_CLAIM_MAP.get(str(engine))
+            if code:
+                add_claim(code, "deep")
+    if "identity" in pages:
+        legal = investigation.get("legal_inconsistency") or {}
+        identity = investigation.get("identity") or {}
+        if legal.get("inconsistent"):
+            add_claim("LEGAL_INCONSISTENT", "identity")
+        if identity.get("play_store"):
+            add_claim("ADS_STORE", "identity")
+    if "data" in pages and investigation.get("readable_records"):
+        add_claim("DEEP_DATA", "data")
 
     has_p1_4 = any(1 <= OFFICIAL_ITEM_POINTS[c["item_code"]] <= 4 for c in claims)
     tickets = [t for t in (evidence.get("abuse_tickets") or []) if t.get("ref_id")]
@@ -457,6 +482,71 @@ def _render_evidence_sections(pdf: _DossierPDF, evidence: dict[str, Any]) -> dic
 
     # Deep public paths (only render when claimable DEEP_* exposure found)
     deep = evidence.get("deep_public") or {}
+    investigation = evidence.get("investigation") or {}
+
+    # Identity & legal inconsistency (who is behind this, and which claims do not hold up)
+    identity = investigation.get("identity") or {}
+    legal = investigation.get("legal_inconsistency") or {}
+    if any(identity.get(k) for k in ("company", "npwp", "email", "phone", "address", "play_store")) or legal.get(
+        "inconsistent"
+    ):
+        pdf.add_page()
+        pages["identity"] = pdf.page_no()
+        pdf.section_heading(f"{sec}. Identitas Operator & Inkonsistensi Klaim Legal")
+        sec += 1
+        rows: list[tuple[str, str]] = [("Host", str(identity.get("host") or evidence.get("seed_domain", "")))]
+        for key, label in (
+            ("company", "Entitas (PT/CV)"),
+            ("npwp", "Nomor NPWP"),
+            ("email", "Email resmi"),
+            ("phone", "Telepon/WhatsApp"),
+            ("address", "Alamat"),
+            ("play_store", "Listing Store"),
+        ):
+            values = identity.get(key) or []
+            if values:
+                rows.append((label, ", ".join(str(v) for v in values[:4])))
+        if legal.get("licences"):
+            rows.append(("Klaim lisensi", ", ".join(str(v) for v in legal["licences"])))
+        pdf.kv_table(rows)
+        if legal.get("reasons"):
+            pdf.body_para("Inkonsistensi yang terbukti dari halaman publik:")
+            for reason in legal["reasons"]:
+                pdf.body_para(f"  - {reason}")
+        if identity.get("registry"):
+            reg = identity["registry"]
+            if reg.get("company"):
+                pdf.body_para(f"Registry entitas (AHU): {reg['company']}", mono=True, size=8)
+            if reg.get("play_store"):
+                pdf.body_para(f"Listing Play Store: {reg['play_store']}", mono=True, size=8)
+
+    # Internal data access (the "we can read their data, not just look at their front page" page)
+    internal = investigation.get("internal_data") or {}
+    readable = [name for name, info in internal.items() if isinstance(info, dict) and info.get("exposed")]
+    if readable:
+        pdf.add_page()
+        pages["data"] = pdf.page_no()
+        pdf.section_heading(f"{sec}. Akses Internal & Data Terbaca (Read-Only)")
+        sec += 1
+        for name in readable:
+            info = internal[name]
+            pdf.kv_table(
+                [
+                    (f"Engine {name}", str(info.get("engine") or name)),
+                    ("URL", str(info.get("url", ""))),
+                    ("HTTP Status", str(info.get("status", ""))),
+                ]
+            )
+            excerpt = str(info.get("excerpt", ""))
+            if excerpt:
+                pdf.body_para("Kutipan data (PII disamarkan):", size=8)
+                pdf.body_para(excerpt[:400], mono=True, size=8)
+        pdf.body_para(
+            "Catatan: seluruh akses bersifat read-only dari halaman publik; tidak ada data yang diubah. "
+            "NIK, nomor HP, dan email disamarkan agar tidak melanggar aturan privasi handbook.",
+            size=8,
+        )
+
     exposed_deep = [
         (k, v)
         for k, v in deep.items()
@@ -496,7 +586,7 @@ def _render_evidence_sections(pdf: _DossierPDF, evidence: dict[str, Any]) -> dic
     ai_note = (
         f"Model AI tercatat pada claims.json: {', '.join(ai_used)}."
         if ai_used
-        else "Catatan pra-submit: AI DeepSeek Uncensored via Netra belum dijalankan pada draf ini. Jalankan analisis Netra sebelum upload resmi sesuai Handbook Bagian 4."
+        else "Catatan pra-submit: ai_used kosong pada draf ini. Netra (DeepSeek Uncensored) wajib tercatat di claims.json sebelum upload final sesuai Handbook Bagian 4."
     )
     pdf.body_para(ai_note)
     pdf.body_para(

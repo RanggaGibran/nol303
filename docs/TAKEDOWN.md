@@ -88,3 +88,24 @@ dibuat tanpa minimal satu item AUTO yang valid.
 - Deteksi gateway bergantung pada teks halaman; rekening sering dimuat dinamis, jadi `--live` dengan
   screenshot deposit lebih akurat daripada cache.
 - IP-to-owner memakai prefix statis; ASN baru di luar daftar akan jatuh ke jalur registrar/aduankonten.
+
+## 7. Investigasi: kita yang membuktikan, bukan sekadar melapor
+
+Tujuan utama tim adalah **membuktikan** operator itu bisa dibobol, datanya bisa dibaca, dan siapa yang
+bermain di belakangnya. Laporan ke registrar/Komdigi adalah konsekuensi, bukan tujuan. Saat `--live`,
+pipeline menjalankan investigasi read-only yang masuk ke dossier:
+
+- **Identitas operator** (`identity`): entitas PT/CV, NPWP, email/telepon resmi, alamat, dan listing
+  Play Store yang menemukan "developer" aplikasinya. Termasuk tautan pencarian AHU untuk verifikasi.
+- **Inkonsistensi klaim legal** (`legal_inconsistency`): mis. situs berbahasa Indonesia mengklaim
+  lisensi PAGCOR/GLI asing, atau menyebut Syarat Ketentuan tanpa menyebut PT pemilik.
+- **Akses internal & data terbaca** (`internal_data`, `readable_records`): engine yang lupa dikunci
+  (Adminer, phpMyAdmin, Laravel Telescope/Horizon, Debugbar, `.git`, `.env`, backup `.sql`) lalu
+  diikuti ke endpoint datanya untuk membuktikan record benar-benar terbaca (tabel user/bet/transaksi).
+
+Item yang otomatis diklaim bila terbukti: `DEEP_DATA`, `DEEP_PMA`, `DEEP_SOURCE`, `LEGAL_INCONSISTENT`,
+`ADS_STORE`. Halaman "Identitas Operator" dan "Akses Internal & Data Terbaca" masuk ke dossier.
+
+Etika dan aturan yang dijaga: sepenuhnya read-only, dan PII (NIK 16 digit, nomor HP, email) **disamarkan**
+di kutipan agar sesuai larangan handbook soal data pribadi sensitif. Panitia tetap bisa memverifikasi
+bentuknya, tapi privasi pemain terjaga.

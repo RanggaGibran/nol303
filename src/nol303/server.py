@@ -691,6 +691,35 @@ _INDEX_HTML = """<!doctype html>
           }
           kitBox.appendChild(weak);
         }
+        const inv = res.investigation || {};
+        if (inv && (inv.identity || inv.legal_inconsistency || inv.readable_records)) {
+          const idBox = document.createElement("div");
+          idBox.style.cssText = "border: 1px solid rgba(37,99,235,0.45); border-radius: 8px; padding: 10px; margin-bottom: 12px;";
+          const idHead = document.createElement("div");
+          idHead.style.cssText = "font-weight: 600; margin-bottom: 6px;";
+          idHead.textContent = "Investigasi Operator & Bukti Bobol";
+          idBox.appendChild(idHead);
+          const ident = inv.identity || {};
+          const legal = inv.legal_inconsistency || {};
+          const add = (text) => {
+            const line = document.createElement("div");
+            line.style.cssText = "font-size: 12px; margin: 3px 0;";
+            line.textContent = text;
+            idBox.appendChild(line);
+          };
+          if (ident.company && ident.company.length) add(`Entitas: ${ident.company.join(", ")}`);
+          if (ident.npwp && ident.npwp.length) add(`NPWP: ${ident.npwp.join(", ")}`);
+          const contacts = [...(ident.email || []), ...(ident.phone || [])];
+          if (contacts.length) add(`Kontak: ${contacts.slice(0, 4).join(", ")}`);
+          if (ident.play_store && ident.play_store.length) add(`Store: ${ident.play_store[0]}`);
+          if (ident.registry && ident.registry.company) add(`Cek AHU: ${ident.registry.company}`);
+          if (legal.inconsistent) {
+            for (const reason of (legal.reasons || [])) add(`Inkonsisten: ${reason}`);
+          }
+          const readable = inv.readable_records || [];
+          if (readable.length) add(`Data internal terbaca (read-only, PII disamarkan): ${readable.join(", ")}`);
+          kitBox.appendChild(idBox);
+        }
         for (const rail of (res.rails || [])) {
           const box = document.createElement("div");
           box.style.cssText = "border: 1px solid rgba(128,128,128,0.35); border-radius: 8px; padding: 10px; margin-bottom: 10px;";

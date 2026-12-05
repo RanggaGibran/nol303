@@ -154,3 +154,51 @@ def test_build_submission_bundle_claims_new_deep_items_and_multirail_actions(tmp
     assert "ACT_TICKET" not in codes
     assert "ACT_ADUAN" not in codes
     assert res["capped_score"] == 20
+
+
+def test_build_submission_bundle_renders_identity_data_and_claimed_investigation_items(tmp_path: Path):
+    ev = {
+        "seed_domain": "bosgacor-sultan.com",
+        "category_claim": "judol",
+        "found_at": "2026-12-06T09:00:00+07:00",
+        "http_status": 200,
+        "response_headers": {"server": "cloudflare", "cf-ray": "abc-SIN"},
+        "a_records": ["104.21.1.1"],
+        "ns_records": ["arya.ns.cloudflare.com", "kai.ns.cloudflare.com"],
+        "keywords": ["slot", "gacor"],
+        "quotes": ["Slot Gacor Maxwin"],
+        "mirror_domains": ["bosgacor.tech"],
+        "deep_public": {"log": {"exposed": True, "url": "https://bosgacor-sultan.com/storage/logs/laravel.log", "status": 200, "excerpt": "stack trace"}},
+        "investigation": {
+            "identity": {
+                "host": "bosgacor-sultan.com",
+                "company": ["PT Sultan Hoki Abadi"],
+                "npwp": ["01.234.567.8-901.000"],
+                "email": ["admin@bosgacor-sultan.com"],
+                "play_store": ["https://play.google.com/store/apps/details?id=com.bosgacor"],
+                "registry": {"company": "https://ahu.go.id/pencarian/profil/PT%20Sultan", "play_store": "https://play.google.com/store/apps/details?id=com.bosgacor"},
+            },
+            "legal_inconsistency": {
+                "licences": ["PAGCOR (Filipina)"],
+                "inconsistent": True,
+                "reasons": ["Situs berbahasa Indonesia mengklaim lisensi asing PAGCOR (Filipina)."],
+            },
+            "internal_data": {
+                "laravel": {"exposed": True, "url": "https://bosgacor-sultan.com/telescope/requests", "status": 200, "engine": "laravel", "excerpt": '[{"method":"POST","uri":"/deposit"}]'},
+            },
+            "readable_records": ["laravel"],
+        },
+        "tools_used": ["nol303-probe"],
+        "ai_used": ["deepseek/deepseek-v4.1-flash:uncensored via api.netra.sh"],
+    }
+    res = build_submission_bundle(ev, output_dir=tmp_path / "inv_out", submission_id="SUB-INV")
+    codes = {c["item_code"] for c in res["claims_data"]["claims"]}
+    assert {"DEEP_DATA", "DEEP_SOURCE", "LEGAL_INCONSISTENT", "ADS_STORE"}.issubset(codes)
+    assert res["claims_data"]["ai_used"] == ["deepseek/deepseek-v4.1-flash:uncensored via api.netra.sh"]
+
+    reader = PdfReader(str(res["pdf_path"]))
+    full = "\n".join((p.extract_text() or "") for p in reader.pages)
+    assert "PT Sultan Hoki Abadi" in full
+    assert "PAGCOR" in full
+    assert "telescope/requests" in full
+    assert "deepseek/deepseek-v4.1-flash:uncensored" in full

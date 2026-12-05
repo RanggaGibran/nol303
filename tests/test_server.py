@@ -199,6 +199,11 @@ def test_server_takedown_log_and_kit_endpoints(tmp_path: Path):
             "abuse_email": "abuse@namecheap.com",
             "payments": {"banks": [{"bank": "BCA", "account": "12345678", "owner": "PT X"}], "ewallets": [], "qris_nmids": [], "va_prefixes": []},
             "quotes": ["Slot Gacor Maxwin"],
+            "investigation": {
+                "identity": {"company": ["PT Takdown Satu"], "npwp": [], "email": [], "phone": [], "play_store": []},
+                "legal_inconsistency": {"inconsistent": True, "reasons": ["Klaim PAGCOR di situs Indonesia"], "licences": ["PAGCOR"]},
+                "readable_records": ["laravel"],
+            },
         },
     )
 
@@ -210,6 +215,8 @@ def test_server_takedown_log_and_kit_endpoints(tmp_path: Path):
     assert any(r["channel"] == "registrar" for r in kit_json["rails"])
     assert kit_json["analysis"]["targets"]["abuse_email"] == "abuse@namecheap.com"
     assert any(c["rail"] == "registrar" for c in kit_json["analysis"]["ranked_rails"])
+    assert kit_json["investigation"]["identity"]["company"] == ["PT Takdown Satu"]
+    assert kit_json["investigation"]["legal_inconsistency"]["inconsistent"] is True
 
     log_resp = client.post(
         "/api/takedown/log",

@@ -30,6 +30,35 @@ from nol303.storage import Database
 from nol303.verifier import run_verification
 
 
+def _format_investigation(investigation: dict) -> str:
+    identity = investigation.get("identity") or {}
+    legal = investigation.get("legal_inconsistency") or {}
+    readable = investigation.get("readable_records") or []
+    lines = ["\n### Investigasi Operator & Bukti Bobol ###"]
+    company = identity.get("company") or []
+    npwp = identity.get("npwp") or []
+    contacts = [*identity.get("email", []), *identity.get("phone", [])]
+    if company:
+        lines.append(f"Entitas: {', '.join(str(c) for c in company[:3])}")
+    if npwp:
+        lines.append(f"NPWP: {', '.join(str(n) for n in npwp[:3])}")
+    if contacts:
+        lines.append(f"Kontak: {', '.join(str(c) for c in contacts[:4])}")
+    if identity.get("play_store"):
+        lines.append(f"Store: {identity['play_store'][0]}")
+    if not (company or npwp or contacts or identity.get("play_store")):
+        lines.append("Identitas: belum ada entitas/PT terpampang di halaman publik.")
+    if legal.get("inconsistent"):
+        lines.append("Inkonsistensi legal terdeteksi:")
+        for reason in legal.get("reasons") or []:
+            lines.append(f"  - {reason}")
+    if readable:
+        lines.append(f"Data internal terbaca (read-only, PII disamarkan): {', '.join(str(r) for r in readable)}")
+    else:
+        lines.append("Data internal: belum ada engine terbuka; coba --live ulang atau cek /telescope, Adminer, phpMyAdmin.")
+    return "\n".join(lines)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="nol303", description="Nol303 pipeline CLI")
     parser.add_argument("--db", type=Path, default=None, help="Path to SQLite database")
@@ -388,6 +417,9 @@ def main(argv: list[str] | None = None) -> int:
                     print(f"     Aksi: {cand['action']}")
                     for reason in cand.get("reasons") or []:
                         print(f"     - {reason}")
+            investigation = kit.get("investigation") or {}
+            if investigation:
+                print(_format_investigation(investigation))
             for rail in kit["rails"]:
                 print(f"\n=== [{rail['channel']}] {rail['title']} ===")
                 print(f"To: {rail['to']}")

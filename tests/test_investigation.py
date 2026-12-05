@@ -1,0 +1,100 @@
+import httpx
+
+from nol303.config import Settings
+from nol303.investigation import (
+    detect_legal_inconsistency,
+    extract_identity,
+    investigate_site,
+    mask_pii,
+    netra_attestation,
+    probe_internal_data,
+)
+
+_HTML = """
+<html lang="id"><head><title>SLOT123</title></head><body>
+<footer>
+  PT Sinar Kemenangan Sejahtera
+  NPWP 01.234.567.8-901.000
+  Jl. Sudirman No. 45 Jakarta
+  Hubungi admin@slot123.xyz atau 0812-8899-1122
+  <a href="https://play.google.com/store/apps/details?id=com.slot123.app">App</a>
+  Berlisensi resmi PAGCOR 18+
+</footer></body></html>
+"""
+
+
+def test_extract_identity_finds_company_npwp_contact_and_store():
+    ident = extract_identity("https://slot123.xyz", _HTML)
+    assert ident["has_identity"] is True
+    assert any("PT Sinar" in c for c in ident["company"])
+    assert ident["npwp"] and ident["npwp"][0].startswith("01.234")
+    assert ident["email"] and "admin@slot123.xyz" in ident["email"]
+    assert ident["phone"]
+    assert ident["play_store"] and "com.slot123.app" in ident["play_store"][0]
+    assert ident["registry"]["company"].startswith("https://ahu.go.id")
+    assert ident["registry"]["play_store"].startswith("https://play.google.com")
+
+
+def test_detect_legal_inconsistency_flags_foreign_licence_on_indonesian_site():
+    ident = extract_identity("https://slot123.xyz", _HTML)
+    legal = detect_legal_inconsistency(
+        page_lang="id",
+        legal_claims=["Klaim lisensi PAGCOR"],
+        html=_HTML,
+        identity=ident,
+        cms_hints=[],
+        network_owner="Cloudflare",
+    )
+    assert legal["inconsistent"] is True
+    assert any("PAGCOR" in r for r in legal["reasons"])
+    assert any("Cloudflare" in r for r in legal["reasons"])
+
+
+def test_mask_pii_hides_nik_phone_and_collapses_email():
+    masked = mask_pii("NIK 3201234567890001 HP 081288991122 email admin@slot123.xyz")
+    assert "3201234567890001" not in masked
+    assert "3201" in masked and "0001" in masked
+    assert "081288991122" not in masked
+    assert "admin@slot123.xyz" not in masked
+    assert masked.endswith("slot123.xyz")
+
+
+def test_probe_internal_data_follows_engine_and_reads_records():
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/telescope/requests":
+            return httpx.Response(200, json=[{"method": "POST", "uri": "/deposit"}])
+        return httpx.Response(404, text="nope")
+
+    deep_public = {"laravel": {"exposed": True, "url": "https://target.example/telescope", "status": 200}}
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        data = probe_internal_data("https://target.example", deep_public=deep_public, client=client)
+    assert data and data["laravel"]["exposed"] is True
+    assert "deposit" in data["laravel"]["excerpt"] or "POST" in data["laravel"]["excerpt"]
+
+
+def test_netra_attestation_requires_credentials():
+    assert netra_attestation(Settings()) is None
+    att = netra_attestation(Settings(ai_base_url="https://api.netra.sh/v1", ai_api_key="k", ai_model="deepseek/deepseek-v4.1-flash:uncensored"))
+    assert att and "deepseek/deepseek-v4.1-flash:uncensored" in att and "api.netra.sh" in att
+    assert netra_attestation(Settings(ai_base_url="https://api.netra.sh/v1", ai_api_key="k"), ran=False) is None
+
+
+def test_investigate_site_combines_identity_data_and_pii_safe_notes():
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/telescope/requests":
+            return httpx.Response(200, json={"NIK": "3201234567890001", "uri": "/deposit"})
+        return httpx.Response(404, text="nope")
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        res = investigate_site(
+            "https://slot123.xyz",
+            _HTML,
+            response_headers={"server": "cloudflare", "cf-ray": "abc-SIN"},
+            deep_public={"laravel": {"exposed": True, "url": "https://slot123.xyz/telescope"}},
+            client=client,
+            legal_claims=["Klaim lisensi PAGCOR"],
+        )
+    assert res["identity"]["has_identity"] is True
+    assert res["legal_inconsistency"]["inconsistent"] is True
+    assert "laravel" in res["readable_records"]
+    assert "3201234567890001" not in res["internal_data"]["laravel"]["excerpt"]
