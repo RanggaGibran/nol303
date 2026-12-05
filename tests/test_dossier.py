@@ -106,3 +106,20 @@ def test_build_submission_bundle_generates_synced_claims_and_text_pdf(tmp_path: 
         assert 1 <= pg <= len(reader.pages)
         page_text = reader.pages[pg - 1].extract_text()
         assert len(page_text.strip()) > 30
+
+
+def test_build_submission_bundle_skips_ads_redirect_when_decoy_wikipedia(tmp_path: Path):
+    ev = {
+        "seed_domain": "decoy-slot.example",
+        "category_claim": "judol",
+        "found_at": "2026-12-05T10:00:00+07:00",
+        "http_status": 403,
+        "response_headers": {"server": "haproxy"},
+        "a_records": ["1.2.3.4"],
+        "redirect_hops": ["https://www.wikipedia.org/"],
+        "tools_used": ["nol303-probe"],
+        "ai_used": [],
+    }
+    res = build_submission_bundle(ev, output_dir=tmp_path / "decoy", submission_id="SUB-DECOY")
+    codes = {c["item_code"] for c in res["claims_data"]["claims"]}
+    assert "ADS_REDIRECT" not in codes

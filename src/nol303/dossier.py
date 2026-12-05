@@ -4,10 +4,26 @@ import json
 import uuid
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from fpdf import FPDF
 
 from nol303.storage import ClusterRecord
+
+_DECOY_REDIRECT_MARKERS = (
+    "wikipedia.org",
+    "google.com",
+    "lamanlabuh.aduankonten.id",
+    "internetpositif",
+    "trustpositif",
+)
+
+
+def _is_valid_ad_redirect(hops: list[str]) -> bool:
+    if not (1 <= len(hops) <= 5):
+        return False
+    final_host = (urlsplit(hops[-1]).hostname or "").lower()
+    return not any(m in final_host for m in _DECOY_REDIRECT_MARKERS)
 
 OFFICIAL_ITEM_POINTS: dict[str, int] = {
     "EVID_BASIC": 1,
@@ -269,7 +285,7 @@ def _derive_claims(
         if evidence.get("tracker_ids") and (evidence.get("affiliate_params") or evidence.get("sponsored_links")):
             add_claim("ADS_AUDIT", "ads")
         hops = evidence.get("redirect_hops") or []
-        if 1 <= len(hops) <= 5:
+        if _is_valid_ad_redirect(hops):
             add_claim("ADS_REDIRECT", "ads")
 
     deep = evidence.get("deep_public") or {}
@@ -305,11 +321,13 @@ def _derive_claims(
 def _render_evidence_sections(pdf: _DossierPDF, evidence: dict[str, Any]) -> dict[str, int]:
     pages: dict[str, int] = {}
     shots = evidence.get("screenshots") or {}
+    sec = 2
 
-    # Section 2: Active site proof + Gambling elements (starts on page 3)
+    # Active site proof + Gambling elements (starts after front matter)
     pdf.add_page()
     pages["active"] = pdf.page_no()
-    pdf.section_heading("2. Bukti Situs Aktif & Elemen Web Ilegal")
+    pdf.section_heading(f"{sec}. Bukti Situs Aktif & Elemen Web Ilegal")
+    sec += 1
     headers_str = ", ".join(f"{k}: {v}" for k, v in (evidence.get("response_headers") or {}).items()) or "-"
     pdf.kv_table(
         [
@@ -323,7 +341,7 @@ def _render_evidence_sections(pdf: _DossierPDF, evidence: dict[str, Any]) -> dic
             ("Arsip urlscan.io", str(evidence.get("urlscan_permalink") or "-")),
             ("Judul Halaman", str(evidence.get("title") or "-")),
             ("Kata Kunci / Provider", f"{', '.join(evidence.get('keywords') or [])} | {', '.join(evidence.get('providers') or [])}"),
-            ("Pasaran Togel", ", ".join(evidence.get("pasaran") or []) or "-"),
+            ("Pasaran Togel", ", ".join(evidence.get('pasaran') or []) or "-"),
             ("CMS / CDN Hints", ", ".join(evidence.get("cms_hints") or []) or "-"),
         ]
     )
@@ -337,24 +355,26 @@ def _render_evidence_sections(pdf: _DossierPDF, evidence: dict[str, Any]) -> dic
         f"Screenshot Halaman Utama | https://{evidence.get('seed_domain', '')} | {evidence.get('found_at', '')}",
     )
 
-    # Section 3: Mirror / Link Alternatif (optional)
+    # Mirror / Link Alternatif (optional)
     mirrors = evidence.get("mirror_domains") or []
     if mirrors:
         pdf.add_page()
         pages["alt"] = pdf.page_no()
-        pdf.section_heading("3. Link Alternatif & Mirror Teridentifikasi")
+        pdf.section_heading(f"{sec}. Link Alternatif & Mirror Teridentifikasi")
+        sec += 1
         pdf.body_para(f"Ditemukan {len(mirrors)} domain mirror keluar dari halaman publik:")
         for m in mirrors[:20]:
             pdf.body_para(f"  - {m}", mono=True, size=8.5)
         if shots.get("alt"):
             pdf.embed_image(shots.get("alt"), "Screenshot Halaman Link Alternatif")
 
-    # Section 4: Cluster analysis (optional)
+    # Cluster analysis (optional)
     cluster = evidence.get("cluster")
     if isinstance(cluster, ClusterRecord) and cluster.member_count >= 2:
         pdf.add_page()
         pages["cluster"] = pdf.page_no()
-        pdf.section_heading(f"4. Analisis Klaster Operator ({cluster.cluster_id})")
+        pdf.section_heading(f"{sec}. Analisis Klaster Operator ({cluster.cluster_id})")
+        sec += 1
         sh = cluster.shared_evidence or {}
         pdf.kv_table(
             [
@@ -374,14 +394,15 @@ def _render_evidence_sections(pdf: _DossierPDF, evidence: dict[str, Any]) -> dic
         for dom in cluster.members[:25]:
             pdf.body_para(f"  - {dom}", mono=True, size=8.5)
 
-    # Section 5: Public Payments & Legal Claims (optional)
+    # Public Payments & Legal Claims (optional)
     payments = evidence.get("payments") or {}
     legal = evidence.get("legal_claims") or []
     has_pay = any(payments.get(k) for k in ("banks", "ewallets", "qris_nmids", "va_prefixes"))
     if has_pay or legal:
         pdf.add_page()
         pages["payments"] = pdf.page_no()
-        pdf.section_heading("5. Instrumen Pembayaran Publik & Klaim Legal")
+        pdf.section_heading(f"{sec}. Instrumen Pembayaran Publik & Klaim Legal")
+        sec += 1
         pay_rows: list[tuple[str, str]] = []
         for b in (payments.get("banks") or [])[:5]:
             pay_rows.append((f"Bank {b['bank']}", f"{b['account']} (a/n {b.get('owner') or '-'})"))
@@ -399,41 +420,49 @@ def _render_evidence_sections(pdf: _DossierPDF, evidence: dict[str, Any]) -> dic
         if shots.get("deposit"):
             pdf.embed_image(shots.get("deposit"), "Screenshot Halaman Deposit Publik")
 
-    # Section 6: Ads, Trackers & Redirects (optional)
+    # Ads, Trackers & Redirects (optional)
     trackers = evidence.get("tracker_ids") or []
     hops = evidence.get("redirect_hops") or []
-    if trackers or hops:
+    valid_hops = hops if _is_valid_ad_redirect(hops) else []
+    if trackers or valid_hops:
         pdf.add_page()
         pages["ads"] = pdf.page_no()
-        pdf.section_heading("6. Jaringan Iklan, Pelacak & Rantai Redirect")
+        pdf.section_heading(f"{sec}. Jaringan Iklan, Pelacak & Rantai Redirect")
+        sec += 1
         pdf.kv_table(
             [
                 ("Tracker IDs", ", ".join(trackers) or "-"),
                 ("AdSense IDs", ", ".join(evidence.get("adsense_ids") or []) or "-"),
                 ("Parameter Afiliasi", ", ".join(evidence.get("affiliate_params") or []) or "-"),
                 ("Link rel=sponsored", "Ya" if evidence.get("sponsored_links") else "Tidak"),
-                ("Redirect Hops", f"{len(hops)} hop: " + " -> ".join(hops) if hops else "-"),
+                ("Redirect Hops", f"{len(valid_hops)} hop: " + " -> ".join(valid_hops) if valid_hops else "-"),
             ]
         )
 
-    # Section 7: Deep public paths (optional, only if actually exposed)
+    # Deep public paths (only render when claimable .git or .env exposure found)
     deep = evidence.get("deep_public") or {}
-    exposed_deep = [(k, v) for k, v in deep.items() if isinstance(v, dict) and v.get("exposed")]
+    exposed_deep = [
+        (k, v)
+        for k, v in deep.items()
+        if k in ("git", "env") and isinstance(v, dict) and v.get("exposed")
+    ]
     if exposed_deep:
         pdf.add_page()
         pages["deep"] = pdf.page_no()
-        pdf.section_heading("7. Pemeriksaan Berkas Publik Terbuka")
+        pdf.section_heading(f"{sec}. Pemeriksaan Berkas Publik Terbuka")
+        sec += 1
         for name, info in exposed_deep:
             pdf.kv_table([(f"Target {name}", str(info.get("url", ""))), ("HTTP Status", str(info.get("status")))])
             pdf.body_para(str(info.get("excerpt", ""))[:400], mono=True, size=8)
 
-    # Section 8: Actions / Abuse / Indonesian ISP Block (optional)
+    # Actions / Abuse / Indonesian ISP Block (optional)
     tickets = evidence.get("abuse_tickets") or []
     aduans = evidence.get("aduan_refs") or []
     if tickets or aduans or evidence.get("isp_blocked"):
         pdf.add_page()
         pages["actions"] = pdf.page_no()
-        pdf.section_heading("8. Status Blokir & Laporan Tindakan")
+        pdf.section_heading(f"{sec}. Status Blokir & Laporan Tindakan")
+        sec += 1
         rows: list[tuple[str, str]] = []
         if evidence.get("isp_blocked"):
             rows.append(("Blokir Jaringan ID", "Terdeteksi mismatch DNS/laman blokir Komdigi saat probe"))
@@ -446,7 +475,7 @@ def _render_evidence_sections(pdf: _DossierPDF, evidence: dict[str, Any]) -> dic
     # Closing page
     pdf.add_page()
     pages["closing"] = pdf.page_no()
-    pdf.section_heading("9. Metode, Penggunaan AI & Pernyataan Penutup")
+    pdf.section_heading(f"{sec}. Metode, Penggunaan AI & Pernyataan Penutup")
     ai_used = evidence.get("ai_used") or []
     ai_note = (
         f"Model AI tercatat pada claims.json: {', '.join(ai_used)}."

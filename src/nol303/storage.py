@@ -952,6 +952,7 @@ class Database:
                            COALESCE(category, 'judol') AS category,
                            isp_blocked,
                            is_redirector,
+                           confidence,
                            ROW_NUMBER() OVER (
                                PARTITION BY root_domain
                                ORDER BY isp_blocked ASC,
@@ -968,7 +969,7 @@ class Database:
                 LEFT JOIN domain_signals ds ON ds.root_domain = r.root_domain
                 WHERE r.rn = 1
                   AND (ds.root_domain IS NULL OR ds.updated_at < ?)
-                ORDER BY r.isp_blocked ASC, r.is_redirector ASC, r.root_domain ASC
+                ORDER BY r.isp_blocked ASC, r.is_redirector ASC, r.confidence DESC, r.root_domain ASC
                 LIMIT ?
                 """,
                 (cutoff, limit),

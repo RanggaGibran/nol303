@@ -42,6 +42,8 @@ def test_extract_html_intelligence_finds_trackers_payments_quotes_and_mirrors():
         <p>Slot Gacor Hari Ini WD Cepat 1 Menit Minimal Deposit Rp10.000 Pasaran Singapore Hongkong Sydney Pragmatic PG Soft</p>
         <a href="https://mirror-satu.net/daftar?clickid=7f31c8" rel="sponsored nofollow">Link Alternatif 1</a>
         <a href="https://mirror-dua.org/login?ref=slot123">Link Alternatif 2</a>
+        <a href="https://d123.cloudfront.net/login">CDN</a>
+        <a href="https://telegram.me/slot123">Telegram</a>
         <div>Bank BCA 7390118842 a/n PT Sinar Kemenangan</div>
         <div>DANA 0812-8899-1122</div>
         <div>QRIS NMID ID2024339812001 VA 3901 0812 8899 1122</div>

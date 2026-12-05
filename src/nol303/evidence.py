@@ -12,7 +12,7 @@ from urllib.parse import parse_qs, urljoin, urlsplit
 
 import httpx
 from bs4 import BeautifulSoup
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageFont
 
 from nol303.config import Settings
 from nol303.normalizer import InvalidURLError, extract_root_domain, normalize_seed_domain, normalize_url
@@ -45,6 +45,32 @@ _MIN_DEP_RE = re.compile(r"min(?:imal)?\s*deposit[^\n]{0,25}?(Rp\s?[\d\.,]+)", r
 _PROVIDERS = ("pragmatic", "pg soft", "pgsoft", "habanero", "joker", "spadegaming", "microgaming", "idn")
 _PASARAN = ("singapore", "hongkong", "sydney", "macau", "sgp", "hk", "sdy")
 _QUOTE_MARKERS = ("slot", "gacor", "maxwin", "togel", "toto", "rtp", "deposit", "withdraw", "wd", "qris", "bonus")
+_IGNORED_MIRROR_ROOTS = PUBLIC_SHORTENERS | frozenset(
+    {
+        "cloudfront.net",
+        "telegram.me",
+        "telegram.org",
+        "whatsapp.com",
+        "facebook.com",
+        "fb.com",
+        "instagram.com",
+        "youtube.com",
+        "twitter.com",
+        "x.com",
+        "tiktok.com",
+        "google.com",
+        "googleapis.com",
+        "gstatic.com",
+        "googletagmanager.com",
+        "cloudflare.com",
+        "amazonaws.com",
+        "b-cdn.net",
+        "jsdelivr.net",
+        "unpkg.com",
+        "w3.org",
+        "wikipedia.org",
+    }
+)
 
 
 def _wib_now_iso() -> str:
@@ -237,7 +263,7 @@ def extract_html_intelligence(base_url: str, html: str) -> dict[str, object]:
             if any(k in path_l or k in anchor_text for k in ("/deposit", "/bank", "/kasir")) and not deposit_page_url:
                 deposit_page_url = abs_url
             continue
-        if is_non_page_asset_url(abs_url) or target_host in PUBLIC_SHORTENERS:
+        if is_non_page_asset_url(abs_url) or target_host in PUBLIC_SHORTENERS or target_root in _IGNORED_MIRROR_ROOTS:
             continue
         if any(k in anchor_text or k in path_l for k in ("alternatif", "mirror", "daftar", "login", "slot", "togel")):
             mirror_domains.add(target_root)
@@ -485,7 +511,7 @@ def capture_screenshot_with_banner(
     out_png: Path,
     *,
     chromium_bin: Path | None = None,
-    timeout: float = 25.0,
+    timeout: float = 45.0,
 ) -> Path | None:
     """Capture headless Chromium 1440x900 PNG and add an external URL+timestamp banner outside DOM."""
     if chromium_bin is None or not Path(chromium_bin).is_file():
@@ -499,6 +525,7 @@ def capture_screenshot_with_banner(
             "--disable-gpu",
             "--no-sandbox",
             "--hide-scrollbars",
+            "--virtual-time-budget=10000",
             "--window-size=1440,900",
             f"--screenshot={raw_png}",
             url,
@@ -512,12 +539,16 @@ def capture_screenshot_with_banner(
 
         with Image.open(raw_png) as src:
             img = src.convert("RGB")
-        banner_h = 36
+        banner_h = 46
         canvas = Image.new("RGB", (img.width, img.height + banner_h), color=(24, 24, 27))
         draw = ImageDraw.Draw(canvas)
         stamp = datetime.now(_WIB).strftime("%Y-%m-%d %H:%M:%S WIB")
         label = f"URL: {url[:95]}  |  Captured: {stamp}  |  {img.width}x{img.height}"
-        draw.text((12, 11), label, fill=(244, 244, 245))
+        try:
+            font = ImageFont.load_default(size=20)
+        except TypeError:
+            font = ImageFont.load_default()
+        draw.text((14, 12), label, fill=(244, 244, 245), font=font)
         canvas.paste(img, (0, banner_h))
         canvas.save(out_png, format="PNG", optimize=True)
     return out_png
@@ -622,6 +653,29 @@ def collect_seed_evidence(
             html = tel.body
         if tel is not None and http_status == 0 and tel.http_status:
             http_status = tel.http_status
+
+        if db is not None and (http_status == 0 or http_status >= 400):
+            known_sig = db.get_domain_signal(root)
+            fallback_url = known_sig.seed_url if known_sig else None
+            if not fallback_url:
+                with db._connect() as conn:
+                    row = conn.execute(
+                        "SELECT submit_url FROM candidates WHERE root_domain = ? AND status = 'verified_positive' AND isp_blocked = 0 ORDER BY is_redirector ASC, confidence DESC LIMIT 1",
+                        (root,),
+                    ).fetchone()
+                    fallback_url = str(row["submit_url"]) if row else None
+            if fallback_url and fallback_url.rstrip("/") != target_url.rstrip("/"):
+                fb_host = normalize_seed_domain(fallback_url)
+                fb_target = f"https://{fb_host}"
+                fb_status, fb_headers, fb_html = _fetch_headers_and_body(fb_target, client, timeout=settings.http_timeout)
+                if fb_status == 200 and fb_html:
+                    seed_host = fb_host
+                    target_url = fb_target
+                    http_status, resp_headers, html = fb_status, fb_headers, fb_html
+                    if runner is not None:
+                        tels2 = runner([target_url], settings)
+                        if tels2:
+                            tel = tels2[0]
 
         final_url = (tel.final_url if tel and tel.final_url else target_url)
         intel = extract_html_intelligence(final_url, html)
