@@ -7,7 +7,7 @@ Wants=network-online.target
 Type=simple
 WorkingDirectory=%h/nol303
 Environment=PYTHONUNBUFFERED=1
-ExecStart=%h/nol303/.venv/bin/nol303 auto --interval 90 --verify-limit 40
+ExecStart=%h/nol303/.venv/bin/nol303 auto --interval 90 --verify-limit 40 --signal-limit 12
 Restart=on-failure
 RestartSec=15
 

@@ -1,0 +1,773 @@
+from __future__ import annotations
+
+import base64
+import hashlib
+import re
+import subprocess
+import tempfile
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Callable
+from urllib.parse import parse_qs, urljoin, urlsplit
+
+import httpx
+from bs4 import BeautifulSoup
+from PIL import Image, ImageDraw
+
+from nol303.config import Settings
+from nol303.normalizer import InvalidURLError, extract_root_domain, normalize_seed_domain, normalize_url
+from nol303.storage import ClusterRecord, Database
+from nol303.verifier import PUBLIC_SHORTENERS, ProbeTelemetry, _JUDOL_CORE, is_non_page_asset_url, run_probe_binary
+
+_WIB = timezone(timedelta(hours=7))
+
+_GA4_RE = re.compile(r"\b(G-[A-Z0-9]{6,14})\b")
+_UA_RE = re.compile(r"\b(UA-\d{4,10}-\d{1,4})\b")
+_GTM_RE = re.compile(r"\b(GTM-[A-Z0-9]{5,12})\b")
+_ADSENSE_RE = re.compile(r"\b(ca-pub-\d{10,20})\b")
+_FB_PIXEL_RE = re.compile(r"fbq\(\s*['\"]init['\"]\s*,\s*['\"](\d{10,20})['\"]")
+
+_BANK_RE = re.compile(
+    r"\b(BCA|BRI|BNI|MANDIRI|CIMB|BSI|PERMATA|DANAMON|SEABANK|JAGO)\b"
+    r"[\s:\-\|]{0,12}(\d[\d\s\-]{6,20}\d)"
+    r"(?:[\s\S]{0,40}?\ba\s*/\s*n\s+([A-Za-z0-9\.\-\s]{3,45}))?",
+    re.I,
+)
+_EWALLET_RE = re.compile(
+    r"\b(DANA|OVO|GOPAY|LINKAJA|SHOPEEPAY)\b[\s:\-\|]{0,12}(08[\d\s\-]{7,13}\d)"
+    r"(?:[\s\S]{0,40}?\ba\s*/\s*n\s+([A-Za-z0-9\.\-\s]{3,45}))?",
+    re.I,
+)
+_QRIS_NMID_RE = re.compile(r"(?:NMID|QRIS)[^\n]{0,30}?\b(ID\d{11,18})\b", re.I)
+_VA_RE = re.compile(r"(?:virtual\s+account|\bVA\b)[^\n]{0,20}?\b(\d{4,6})(?=(?:[\s\-]*\d){6,})", re.I)
+_MIN_DEP_RE = re.compile(r"min(?:imal)?\s*deposit[^\n]{0,25}?(Rp\s?[\d\.,]+)", re.I)
+
+_PROVIDERS = ("pragmatic", "pg soft", "pgsoft", "habanero", "joker", "spadegaming", "microgaming", "idn")
+_PASARAN = ("singapore", "hongkong", "sydney", "macau", "sgp", "hk", "sdy")
+_QUOTE_MARKERS = ("slot", "gacor", "maxwin", "togel", "toto", "rtp", "deposit", "withdraw", "wd", "qris", "bonus")
+
+
+def _wib_now_iso() -> str:
+    return datetime.now(_WIB).isoformat(timespec="seconds")
+
+
+def mmh3_hash32(data: bytes, seed: int = 0) -> int:
+    """Compute signed 32-bit MurmurHash3 (x86_32) compatible with Shodan favicon hashing."""
+    c1 = 0xCC9E2D51
+    c2 = 0x1B873593
+    h1 = seed & 0xFFFFFFFF
+    length = len(data)
+    nblocks = length // 4
+
+    for idx in range(nblocks):
+        start = idx * 4
+        k1 = int.from_bytes(data[start : start + 4], "little")
+        k1 = (k1 * c1) & 0xFFFFFFFF
+        k1 = ((k1 << 15) | (k1 >> 17)) & 0xFFFFFFFF
+        k1 = (k1 * c2) & 0xFFFFFFFF
+        h1 ^= k1
+        h1 = ((h1 << 13) | (h1 >> 19)) & 0xFFFFFFFF
+        h1 = ((h1 * 5) + 0xE6546B64) & 0xFFFFFFFF
+
+    tail_start = nblocks * 4
+    if tail_start < length:
+        k1 = int.from_bytes(data[tail_start:], "little")
+        k1 = (k1 * c1) & 0xFFFFFFFF
+        k1 = ((k1 << 15) | (k1 >> 17)) & 0xFFFFFFFF
+        k1 = (k1 * c2) & 0xFFFFFFFF
+        h1 ^= k1
+
+    h1 ^= length
+    h1 ^= h1 >> 16
+    h1 = (h1 * 0x85EBCA6B) & 0xFFFFFFFF
+    h1 ^= h1 >> 13
+    h1 = (h1 * 0xC2B2AE35) & 0xFFFFFFFF
+    h1 ^= h1 >> 16
+    return h1 - 0x100000000 if (h1 & 0x80000000) else h1
+
+
+def favicon_mmh3_hash(raw_bytes: bytes) -> int:
+    """Return Shodan-style signed mmh3 hash of RFC-2045 base64-encoded favicon bytes."""
+    encoded = base64.encodebytes(raw_bytes)
+    return mmh3_hash32(encoded, 0)
+
+
+def _find_quotes(text: str, limit: int = 5) -> list[str]:
+    quotes: list[str] = []
+    seen: set[str] = set()
+    for raw_line in re.split(r"[\r\n]+|(?<=[\.\!\?\|])\s+", text):
+        snippet = re.sub(r"\s+", " ", raw_line).strip()
+        if len(snippet) < 8 or len(snippet) > 180:
+            continue
+        low = snippet.lower()
+        if any(m in low for m in _QUOTE_MARKERS) and snippet not in seen:
+            seen.add(snippet)
+            quotes.append(snippet)
+            if len(quotes) >= limit:
+                break
+    return quotes
+
+
+def _extract_payments(text: str) -> dict[str, object]:
+    banks: list[dict[str, str]] = []
+    seen_banks: set[tuple[str, str]] = set()
+    for match in _BANK_RE.finditer(text):
+        bank_name = match.group(1).upper()
+        acct = re.sub(r"\D", "", match.group(2))
+        if not (8 <= len(acct) <= 18):
+            continue
+        owner = re.sub(r"\s+", " ", (match.group(3) or "")).strip(" ,.;|")
+        key = (bank_name, acct)
+        if key not in seen_banks:
+            seen_banks.add(key)
+            banks.append({"bank": bank_name, "account": acct, "owner": owner})
+
+    ewallets: list[dict[str, str]] = []
+    seen_ew: set[tuple[str, str]] = set()
+    for match in _EWALLET_RE.finditer(text):
+        prov = match.group(1).upper()
+        num = re.sub(r"\D", "", match.group(2))
+        if not (9 <= len(num) <= 15):
+            continue
+        owner = re.sub(r"\s+", " ", (match.group(3) or "")).strip(" ,.;|")
+        key = (prov, num)
+        if key not in seen_ew:
+            seen_ew.add(key)
+            ewallets.append({"provider": prov, "number": num, "owner": owner})
+
+    qris_nmids = sorted({m.group(1).upper() for m in _QRIS_NMID_RE.finditer(text)})
+    va_prefixes = sorted({m.group(1) for m in _VA_RE.finditer(text)})
+    min_dep_match = _MIN_DEP_RE.search(text)
+    return {
+        "banks": banks,
+        "ewallets": ewallets,
+        "qris_nmids": qris_nmids,
+        "va_prefixes": va_prefixes,
+        "min_deposit": min_dep_match.group(1) if min_dep_match else "",
+    }
+
+
+def extract_html_intelligence(base_url: str, html: str) -> dict[str, object]:
+    """Extract verifiable trackers, mirrors, gambling signals, payments, and legal claims from HTML."""
+    empty_payments = {"banks": [], "ewallets": [], "qris_nmids": [], "va_prefixes": [], "min_deposit": ""}
+    if not html:
+        return {
+            "title": "",
+            "meta_desc": "",
+            "favicon_url": urljoin(base_url, "/favicon.ico"),
+            "tracker_ids": [],
+            "adsense_ids": [],
+            "affiliate_params": [],
+            "sponsored_links": False,
+            "keywords": [],
+            "providers": [],
+            "pasaran": [],
+            "cms_hints": [],
+            "mirror_domains": [],
+            "mirror_urls": [],
+            "alt_page_url": None,
+            "deposit_page_url": None,
+            "legal_claims": [],
+            "payments": empty_payments,
+            "quotes": [],
+        }
+
+    soup = BeautifulSoup(html, "html.parser")
+    title = soup.title.get_text(" ", strip=True) if soup.title else ""
+    meta_desc_tag = soup.find("meta", attrs={"name": re.compile(r"^description$", re.I)})
+    meta_desc = str(meta_desc_tag.get("content", "")).strip() if meta_desc_tag else ""
+
+    cms_hints: list[str] = []
+    gen_tag = soup.find("meta", attrs={"name": re.compile(r"^generator$", re.I)})
+    if gen_tag and gen_tag.get("content"):
+        cms_hints.append(str(gen_tag["content"]).strip())
+    if "_next/" in html:
+        cms_hints.append("Next.js")
+    if "/_nuxt/" in html:
+        cms_hints.append("Nuxt")
+    if "wp-content" in html and "WordPress" not in " ".join(cms_hints):
+        cms_hints.append("WordPress")
+
+    favicon_url = urljoin(base_url, "/favicon.ico")
+    for link_tag in soup.find_all("link", href=True):
+        rel = " ".join(link_tag.get("rel") or []).lower()
+        if "icon" in rel:
+            favicon_url = urljoin(base_url, str(link_tag["href"]).strip())
+            break
+
+    ga_ids = sorted(set(_GA4_RE.findall(html)) | set(_UA_RE.findall(html)))
+    gtm_ids = sorted(set(_GTM_RE.findall(html)))
+    adsense_ids = sorted(set(_ADSENSE_RE.findall(html)))
+    fb_pixels = sorted(set(_FB_PIXEL_RE.findall(html)))
+    tracker_ids = sorted(set(ga_ids) | set(gtm_ids) | set(adsense_ids) | set(fb_pixels))
+
+    base_host = urlsplit(base_url).hostname or ""
+    base_root = extract_root_domain(base_host.lower().lstrip("www.")) if base_host else ""
+    mirror_domains: set[str] = set()
+    mirror_urls: list[str] = []
+    affiliate_params: set[str] = set()
+    sponsored_links = False
+    alt_page_url: str | None = None
+    deposit_page_url: str | None = None
+
+    for anchor in soup.find_all("a", href=True):
+        href = str(anchor["href"]).strip()
+        if not href or href.startswith(("#", "javascript:", "mailto:", "tel:")):
+            continue
+        rel_val = " ".join(anchor.get("rel") or []).lower()
+        if "sponsored" in rel_val:
+            sponsored_links = True
+        abs_url = urljoin(base_url, href)
+        parts = urlsplit(abs_url)
+        if parts.scheme not in ("http", "https") or not parts.hostname:
+            continue
+        qs = parse_qs(parts.query)
+        for pkey in ("ref", "clickid", "utm_source", "aff", "affiliate"):
+            if pkey in qs:
+                affiliate_params.add(pkey)
+        target_host = parts.hostname.lower()
+        if target_host.startswith("www."):
+            target_host = target_host[4:]
+        target_root = extract_root_domain(target_host)
+        anchor_text = anchor.get_text(" ", strip=True).lower()
+        path_l = parts.path.lower()
+        if target_root == base_root:
+            if any(k in path_l or k in anchor_text for k in ("link-alternatif", "alternatif", "mirror")) and not alt_page_url:
+                alt_page_url = abs_url
+            if any(k in path_l or k in anchor_text for k in ("/deposit", "/bank", "/kasir")) and not deposit_page_url:
+                deposit_page_url = abs_url
+            continue
+        if is_non_page_asset_url(abs_url) or target_host in PUBLIC_SHORTENERS:
+            continue
+        if any(k in anchor_text or k in path_l for k in ("alternatif", "mirror", "daftar", "login", "slot", "togel")):
+            mirror_domains.add(target_root)
+            if abs_url not in mirror_urls:
+                mirror_urls.append(abs_url)
+
+    for tag in soup(["script", "style", "noscript"]):
+        tag.decompose()
+    body_text = soup.get_text("\n", strip=True)
+    combined_l = f"{title}\n{meta_desc}\n{body_text}".lower()
+
+    keywords = sorted({kw for kw in _JUDOL_CORE if re.search(rf"(?<![a-z0-9]){re.escape(kw)}(?![a-z0-9])", combined_l)})
+    providers = sorted({p for p in _PROVIDERS if p in combined_l})
+    pasaran = sorted({p for p in _PASARAN if re.search(rf"(?<![a-z0-9]){re.escape(p)}(?![a-z0-9])", combined_l)})
+
+    legal_claims: list[str] = []
+    for marker, label in (
+        ("pagcor", "Klaim lisensi PAGCOR"),
+        ("bmm testlabs", "Klaim sertifikasi BMM"),
+        ("18+", "Badge usia 18+"),
+        ("syarat", "Halaman Syarat & Ketentuan"),
+        ("terms", "Halaman Terms"),
+    ):
+        if marker in combined_l:
+            legal_claims.append(label)
+
+    return {
+        "title": title,
+        "meta_desc": meta_desc,
+        "favicon_url": favicon_url,
+        "tracker_ids": tracker_ids,
+        "adsense_ids": adsense_ids,
+        "affiliate_params": sorted(affiliate_params),
+        "sponsored_links": sponsored_links,
+        "keywords": keywords,
+        "providers": providers,
+        "pasaran": pasaran,
+        "cms_hints": cms_hints,
+        "mirror_domains": sorted(mirror_domains),
+        "mirror_urls": mirror_urls[:20],
+        "alt_page_url": alt_page_url,
+        "deposit_page_url": deposit_page_url,
+        "legal_claims": legal_claims,
+        "payments": _extract_payments(body_text),
+        "quotes": _find_quotes(f"{title}\n{body_text}", limit=5),
+    }
+
+
+def query_doh_records(
+    domain: str,
+    record_type: str = "A",
+    client: httpx.Client | None = None,
+    doh_url: str = "https://cloudflare-dns.com/dns-query",
+    timeout: float = 6.0,
+) -> list[str]:
+    """Resolve public DNS records (A or NS) via DNS-over-HTTPS JSON API."""
+    owns = client is None
+    http_client = client if client is not None else httpx.Client(timeout=timeout)
+    try:
+        resp = http_client.get(
+            doh_url,
+            params={"name": domain, "type": record_type},
+            headers={"Accept": "application/dns-json"},
+            timeout=timeout,
+        )
+        resp.raise_for_status()
+        answers = resp.json().get("Answer") or []
+        vals = [str(a.get("data", "")).strip().rstrip(".").lower() for a in answers if a.get("data")]
+        return sorted({v for v in vals if v})
+    except (httpx.HTTPError, ValueError):
+        return []
+    finally:
+        if owns:
+            http_client.close()
+
+
+def _extract_vcard_fn(entity: dict[str, object]) -> str:
+    vcard = entity.get("vcardArray")
+    if isinstance(vcard, list) and len(vcard) >= 2 and isinstance(vcard[1], list):
+        for prop in vcard[1]:
+            if isinstance(prop, list) and len(prop) >= 4 and prop[0] == "fn":
+                return str(prop[3]).strip()
+    return ""
+
+
+def _extract_vcard_email(entity: dict[str, object]) -> str:
+    vcard = entity.get("vcardArray")
+    if isinstance(vcard, list) and len(vcard) >= 2 and isinstance(vcard[1], list):
+        for prop in vcard[1]:
+            if isinstance(prop, list) and len(prop) >= 4 and prop[0] == "email":
+                return str(prop[3]).strip()
+    return ""
+
+
+def query_rdap(domain: str, client: httpx.Client | None = None, timeout: float = 8.0) -> dict[str, object]:
+    """Fetch public RDAP domain registration, registrar, and abuse email if available."""
+    owns = client is None
+    http_client = client if client is not None else httpx.Client(timeout=timeout, follow_redirects=True)
+    out = {"registrar": "", "abuse_email": "", "created_at": "", "updated_at": ""}
+    try:
+        resp = http_client.get(f"https://rdap.org/domain/{domain}", timeout=timeout)
+        if resp.status_code >= 400:
+            return out
+        data = resp.json()
+        for ent in data.get("entities") or []:
+            roles = [str(r).lower() for r in (ent.get("roles") or [])]
+            if "registrar" in roles and not out["registrar"]:
+                out["registrar"] = _extract_vcard_fn(ent)
+            if "abuse" in roles and not out["abuse_email"]:
+                out["abuse_email"] = _extract_vcard_email(ent)
+            for sub in ent.get("entities") or []:
+                sub_roles = [str(r).lower() for r in (sub.get("roles") or [])]
+                if "abuse" in sub_roles and not out["abuse_email"]:
+                    out["abuse_email"] = _extract_vcard_email(sub)
+        for ev in data.get("events") or []:
+            action = str(ev.get("eventAction", "")).lower()
+            date_val = str(ev.get("eventDate", "")).strip()
+            if action == "registration" and date_val:
+                out["created_at"] = date_val
+            elif action == "last changed" and date_val:
+                out["updated_at"] = date_val
+        return out
+    except (httpx.HTTPError, ValueError):
+        return out
+    finally:
+        if owns:
+            http_client.close()
+
+
+def query_crtsh_sans(domain: str, client: httpx.Client | None = None, timeout: float = 10.0) -> list[str]:
+    """Fetch SAN root domains from crt.sh, skipping multi-tenant CDN certs (>25 roots)."""
+    owns = client is None
+    http_client = client if client is not None else httpx.Client(timeout=timeout)
+    try:
+        resp = http_client.get(f"https://crt.sh/?q={domain}&output=json", timeout=timeout)
+        if resp.status_code >= 400:
+            return []
+        rows = resp.json()
+        sans: set[str] = set()
+        for row in rows[:25]:
+            cert_roots: set[str] = set()
+            for entry in str(row.get("name_value", "")).splitlines():
+                host = entry.strip().lower().lstrip("*.")
+                if not host or "." not in host or "*" in host:
+                    continue
+                cert_roots.add(extract_root_domain(host))
+            if 1 <= len(cert_roots) <= 25:
+                sans.update(cert_roots)
+        return sorted(sans)
+    except (httpx.HTTPError, ValueError):
+        return []
+    finally:
+        if owns:
+            http_client.close()
+
+
+def query_urlscan_permalink(domain: str, client: httpx.Client | None = None, timeout: float = 8.0) -> str | None:
+    """Return latest public urlscan.io archive permalink for domain if indexed."""
+    owns = client is None
+    http_client = client if client is not None else httpx.Client(timeout=timeout)
+    try:
+        resp = http_client.get(
+            "https://urlscan.io/api/v1/search/",
+            params={"q": f"page.domain:{domain}", "size": 1},
+            timeout=timeout,
+        )
+        if resp.status_code >= 400:
+            return None
+        results = resp.json().get("results") or []
+        if not results:
+            return None
+        task = results[0].get("task") or {}
+        uuid_val = str(task.get("uuid") or results[0].get("_id") or "").strip()
+        return f"https://urlscan.io/result/{uuid_val}/" if uuid_val else None
+    except (httpx.HTTPError, ValueError):
+        return None
+    finally:
+        if owns:
+            http_client.close()
+
+
+def probe_public_deep_paths(
+    base_url: str,
+    client: httpx.Client | None = None,
+    timeout: float = 6.0,
+) -> dict[str, dict[str, object]]:
+    """Perform read-only public HTTP GET checks for accidental .git, .env, or sitemap leaks."""
+    owns = client is None
+    http_client = client if client is not None else httpx.Client(timeout=timeout, follow_redirects=False)
+    checks = {
+        "git": ("/.git/config", lambda b: "[core]" in b and "<html" not in b.lower()),
+        "env": ("/.env", lambda b: ("APP_KEY=" in b or "DB_HOST=" in b or "DB_DATABASE=" in b) and "<html" not in b.lower()),
+        "sitemap": ("/sitemap.xml", lambda b: "<urlset" in b.lower() or "<sitemapindex" in b.lower()),
+    }
+    out: dict[str, dict[str, object]] = {}
+    try:
+        for name, (path, validator) in checks.items():
+            target = urljoin(base_url, path)
+            try:
+                resp = http_client.get(target, timeout=timeout)
+                body = resp.text[:4096]
+                exposed = resp.status_code == 200 and validator(body)
+                out[name] = {
+                    "url": target,
+                    "status": resp.status_code,
+                    "exposed": exposed,
+                    "excerpt": body[:400] if exposed else "",
+                }
+            except httpx.HTTPError:
+                out[name] = {"url": target, "status": 0, "exposed": False, "excerpt": ""}
+        return out
+    finally:
+        if owns:
+            http_client.close()
+
+
+def _fetch_favicon_mmh3(favicon_url: str, client: httpx.Client, timeout: float = 6.0) -> int | None:
+    try:
+        resp = client.get(favicon_url, timeout=timeout)
+        if resp.status_code != 200 or not resp.content:
+            return None
+        ctype = resp.headers.get("content-type", "").lower()
+        if "text/html" in ctype or resp.content.lstrip()[:15].lower().startswith(b"<!doctype"):
+            return None
+        return favicon_mmh3_hash(resp.content)
+    except httpx.HTTPError:
+        return None
+
+
+def _fetch_headers_and_body(url: str, client: httpx.Client, timeout: float = 8.0) -> tuple[int, dict[str, str], str]:
+    try:
+        resp = client.get(url, timeout=timeout, follow_redirects=True)
+        interesting = {
+            k.lower(): v
+            for k, v in resp.headers.items()
+            if k.lower() in ("server", "content-type", "cf-ray", "x-powered-by", "cache-control")
+        }
+        return (resp.status_code, interesting, resp.text)
+    except httpx.HTTPError:
+        return (0, {}, "")
+
+
+def capture_screenshot_with_banner(
+    url: str,
+    out_png: Path,
+    *,
+    chromium_bin: Path | None = None,
+    timeout: float = 25.0,
+) -> Path | None:
+    """Capture headless Chromium 1440x900 PNG and add an external URL+timestamp banner outside DOM."""
+    if chromium_bin is None or not Path(chromium_bin).is_file():
+        return None
+    out_png.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory() as tmpdir:
+        raw_png = Path(tmpdir) / "raw.png"
+        cmd = [
+            str(chromium_bin),
+            "--headless",
+            "--disable-gpu",
+            "--no-sandbox",
+            "--hide-scrollbars",
+            "--window-size=1440,900",
+            f"--screenshot={raw_png}",
+            url,
+        ]
+        try:
+            proc = subprocess.run(cmd, capture_output=True, timeout=timeout, check=False)
+        except (OSError, subprocess.SubprocessError):
+            return None
+        if proc.returncode != 0 or not raw_png.is_file():
+            return None
+
+        with Image.open(raw_png) as src:
+            img = src.convert("RGB")
+        banner_h = 36
+        canvas = Image.new("RGB", (img.width, img.height + banner_h), color=(24, 24, 27))
+        draw = ImageDraw.Draw(canvas)
+        stamp = datetime.now(_WIB).strftime("%Y-%m-%d %H:%M:%S WIB")
+        label = f"URL: {url[:95]}  |  Captured: {stamp}  |  {img.width}x{img.height}"
+        draw.text((12, 11), label, fill=(244, 244, 245))
+        canvas.paste(img, (0, banner_h))
+        canvas.save(out_png, format="PNG", optimize=True)
+    return out_png
+
+
+def harvest_domain_signals(
+    db: Database,
+    settings: Settings,
+    *,
+    limit: int = 25,
+    client: httpx.Client | None = None,
+    include_crtsh: bool = True,
+) -> int:
+    """Passively harvest cluster-building signals for verified_positive root domains."""
+    roots = db.list_positive_roots_for_enrichment(limit=limit)
+    if not roots:
+        return 0
+
+    owns = client is None
+    http_client = client if client is not None else httpx.Client(
+        timeout=settings.http_timeout,
+        follow_redirects=True,
+        headers={"User-Agent": "Mozilla/5.0 (compatible; Nol303-OSINT/1.0)"},
+    )
+    saved = 0
+    try:
+        for item in roots:
+            root = str(item["root_domain"])
+            seed_url = str(item["submit_url"])
+            category = str(item["category"])
+            status_code, _, html = _fetch_headers_and_body(seed_url, http_client, timeout=settings.http_timeout)
+            intel = extract_html_intelligence(seed_url, html)
+            fav_hash = _fetch_favicon_mmh3(str(intel["favicon_url"]), http_client, timeout=6.0) if status_code == 200 else None
+            ns_list = query_doh_records(root, "NS", client=http_client, doh_url=settings.doh_url)
+            a_list = query_doh_records(root, "A", client=http_client, doh_url=settings.doh_url)
+            sans = query_crtsh_sans(root, client=http_client) if include_crtsh else []
+
+            db.upsert_domain_signal(
+                root,
+                seed_url=seed_url,
+                category=category,
+                favicon_mmh3=fav_hash,
+                tracker_ids=list(intel["tracker_ids"]),
+                san_domains=sans,
+                ns_pair=",".join(ns_list) if ns_list else None,
+                ips=a_list,
+                mirror_domains=list(intel["mirror_domains"]),
+                signals={
+                    "title": intel["title"],
+                    "keywords": intel["keywords"],
+                    "providers": intel["providers"],
+                    "pasaran": intel["pasaran"],
+                    "payments": intel["payments"],
+                    "legal_claims": intel["legal_claims"],
+                    "adsense_ids": intel["adsense_ids"],
+                },
+            )
+            saved += 1
+    finally:
+        if owns:
+            http_client.close()
+    return saved
+
+
+def collect_seed_evidence(
+    seed_domain_or_url: str,
+    *,
+    settings: Settings,
+    db: Database | None = None,
+    cluster: ClusterRecord | None = None,
+    out_dir: Path | None = None,
+    take_screenshots: bool = True,
+    http_client: httpx.Client | None = None,
+    probe_runner: Callable[[list[str], Settings], list[ProbeTelemetry]] | None = None,
+    category_claim: str | None = None,
+    abuse_tickets: list[dict[str, str]] | None = None,
+    aduan_refs: list[dict[str, str]] | None = None,
+) -> dict[str, object]:
+    """Collect fresh (<24h), passive, reproducible OSINT evidence for a Hackathon 303 seed domain."""
+    seed_host = normalize_seed_domain(seed_domain_or_url)
+    root = extract_root_domain(seed_host)
+    target_url = f"https://{seed_host}"
+    found_at = _wib_now_iso()
+
+    owns = http_client is None
+    client = http_client if http_client is not None else httpx.Client(
+        timeout=settings.http_timeout,
+        follow_redirects=True,
+        headers={"User-Agent": "Mozilla/5.0 (compatible; Nol303-OSINT/1.0)"},
+    )
+
+    try:
+        runner = probe_runner if probe_runner is not None else (run_probe_binary if settings.probe_bin else None)
+        tel: ProbeTelemetry | None = None
+        if runner is not None:
+            tels = runner([target_url], settings)
+            if tels:
+                tel = tels[0]
+
+        http_status, resp_headers, html = _fetch_headers_and_body(target_url, client, timeout=settings.http_timeout)
+        if tel is not None and not html and tel.body:
+            html = tel.body
+        if tel is not None and http_status == 0 and tel.http_status:
+            http_status = tel.http_status
+
+        final_url = (tel.final_url if tel and tel.final_url else target_url)
+        intel = extract_html_intelligence(final_url, html)
+
+        # Follow public /link-alternatif or /deposit pages when linked cleanly without login.
+        for extra_key in ("alt_page_url", "deposit_page_url"):
+            extra_url = intel.get(extra_key)
+            if isinstance(extra_url, str) and extra_url:
+                st, _, extra_html = _fetch_headers_and_body(extra_url, client, timeout=settings.http_timeout)
+                if st == 200 and extra_html:
+                    extra_intel = extract_html_intelligence(extra_url, extra_html)
+                    intel["mirror_domains"] = sorted(set(intel["mirror_domains"]) | set(extra_intel["mirror_domains"]))
+                    intel["payments"] = _merge_payments(intel["payments"], extra_intel["payments"])
+
+        fav_hash = _fetch_favicon_mmh3(str(intel["favicon_url"]), client, timeout=6.0)
+        a_records = query_doh_records(seed_host, "A", client=client, doh_url=settings.doh_url)
+        if tel and tel.system_ips:
+            a_records = sorted(set(a_records) | set(tel.system_ips))
+        ns_records = query_doh_records(root, "NS", client=client, doh_url=settings.doh_url)
+        rdap = query_rdap(root, client=client)
+        sans = query_crtsh_sans(seed_host, client=client)
+        urlscan_link = query_urlscan_permalink(seed_host, client=client)
+        deep_public = probe_public_deep_paths(target_url, client=client)
+
+        screenshots: dict[str, str] = {}
+        if take_screenshots and out_dir is not None and settings.chromium_bin is not None:
+            shot_dir = out_dir / "screenshots"
+            home_shot = capture_screenshot_with_banner(target_url, shot_dir / "home.png", chromium_bin=settings.chromium_bin)
+            if home_shot:
+                screenshots["home"] = str(home_shot)
+            for shot_key, url_key in (("alt", "alt_page_url"), ("deposit", "deposit_page_url")):
+                sub_url = intel.get(url_key)
+                if isinstance(sub_url, str) and sub_url:
+                    sub_shot = capture_screenshot_with_banner(sub_url, shot_dir / f"{shot_key}.png", chromium_bin=settings.chromium_bin)
+                    if sub_shot:
+                        screenshots[shot_key] = str(sub_shot)
+
+        if db is not None:
+            cand = db.get_candidate(seed_host) or db.get_candidate(root)
+            inferred_cat = category_claim or (cand.category if cand and cand.category in ("judol", "pinjol", "scam") else "judol")
+            if cluster is None:
+                cluster = db.get_cluster_for_domain(root) or db.get_cluster_for_domain(seed_host)
+            db.upsert_domain_signal(
+                root,
+                seed_url=target_url,
+                category=inferred_cat,
+                favicon_mmh3=fav_hash,
+                tracker_ids=list(intel["tracker_ids"]),
+                san_domains=sans,
+                ns_pair=",".join(ns_records) if ns_records else None,
+                ips=a_records,
+                mirror_domains=list(intel["mirror_domains"]),
+                signals={
+                    "title": intel["title"],
+                    "keywords": intel["keywords"],
+                    "providers": intel["providers"],
+                    "pasaran": intel["pasaran"],
+                    "payments": intel["payments"],
+                    "legal_claims": intel["legal_claims"],
+                    "adsense_ids": intel["adsense_ids"],
+                },
+            )
+        else:
+            inferred_cat = category_claim or "judol"
+
+        cat_map = {"judol": "judol", "pinjol": "ilegal_lain", "scam": "penipuan"}
+        norm_cat = category_claim if category_claim in ("judol", "penipuan", "ilegal_lain", "tidak_yakin") else cat_map.get(inferred_cat, "judol")
+
+        return {
+            "seed_domain": seed_host,
+            "root_domain": root,
+            "category_claim": norm_cat,
+            "found_at": found_at,
+            "http_status": http_status,
+            "response_headers": resp_headers,
+            "a_records": a_records,
+            "ns_records": ns_records,
+            "tls_issuer": tel.tls_issuer if tel else "",
+            "registrar": rdap.get("registrar", ""),
+            "abuse_email": rdap.get("abuse_email", ""),
+            "created_at": rdap.get("created_at", ""),
+            "urlscan_permalink": urlscan_link or "",
+            "title": intel["title"],
+            "meta_desc": intel["meta_desc"],
+            "keywords": intel["keywords"],
+            "providers": intel["providers"],
+            "pasaran": intel["pasaran"],
+            "quotes": intel["quotes"],
+            "cms_hints": intel["cms_hints"],
+            "mirror_domains": intel["mirror_domains"],
+            "favicon_mmh3": fav_hash,
+            "tracker_ids": intel["tracker_ids"],
+            "adsense_ids": intel["adsense_ids"],
+            "affiliate_params": intel["affiliate_params"],
+            "sponsored_links": intel["sponsored_links"],
+            "redirect_hops": tel.redirect_hops if tel else [],
+            "san_domains": sans,
+            "payments": intel["payments"],
+            "legal_claims": intel["legal_claims"],
+            "deep_public": deep_public,
+            "isp_blocked": bool(tel.isp_dns_mismatch) if tel else False,
+            "screenshots": screenshots,
+            "cluster": cluster,
+            "tools_used": _used_tools_list(tel is not None, urlscan_link, sans, screenshots),
+            "ai_used": [],
+            "abuse_tickets": abuse_tickets or [],
+            "aduan_refs": aduan_refs or [],
+            "signal_hash": hashlib.sha256(f"{seed_host}|{found_at}".encode()).hexdigest()[:12],
+        }
+    finally:
+        if owns:
+            client.close()
+
+
+def _merge_payments(base: dict[str, object], extra: dict[str, object]) -> dict[str, object]:
+    merged_banks = list(base.get("banks") or [])
+    seen_b = {(b["bank"], b["account"]) for b in merged_banks}
+    for b in extra.get("banks") or []:
+        if (b["bank"], b["account"]) not in seen_b:
+            merged_banks.append(b)
+
+    merged_ew = list(base.get("ewallets") or [])
+    seen_e = {(e["provider"], e["number"]) for e in merged_ew}
+    for e in extra.get("ewallets") or []:
+        if (e["provider"], e["number"]) not in seen_e:
+            merged_ew.append(e)
+
+    return {
+        "banks": merged_banks,
+        "ewallets": merged_ew,
+        "qris_nmids": sorted(set(base.get("qris_nmids") or []) | set(extra.get("qris_nmids") or [])),
+        "va_prefixes": sorted(set(base.get("va_prefixes") or []) | set(extra.get("va_prefixes") or [])),
+        "min_deposit": base.get("min_deposit") or extra.get("min_deposit") or "",
+    }
+
+
+def _used_tools_list(
+    used_probe: bool, urlscan_link: str | None, sans: list[str], screenshots: dict[str, str]
+) -> list[str]:
+    tools = ["httpx", "dns-over-https", "rdap.org"]
+    if used_probe:
+        tools.append("nol303-probe")
+    if sans:
+        tools.append("crt.sh")
+    if urlscan_link:
+        tools.append("urlscan.io")
+    if screenshots:
+        tools.append("chromium-headless")
+    return tools

@@ -153,3 +153,22 @@ def test_run_auto_loop_drains_discovered_backlog_inside_cycle(tmp_path: Path):
     assert verify_calls == 3
     assert db.get_stats().get("discovered", 0) == 0
     assert db.get_stats()["verified_positive"] == 3
+
+
+def test_run_auto_cycle_can_enrich_signals_and_rebuild_clusters(tmp_path: Path):
+    db = Database(tmp_path / "auto_sig.db")
+    db.init_schema()
+    stats = run_auto_cycle(
+        db,
+        Settings(),
+        signal_limit=5,
+        crtsh_fn=lambda **kw: [],
+        urlscan_fn=lambda **kw: [],
+        mirrors_fn=lambda seeds: [],
+        verify_fn=lambda db_obj, settings, limit=100, use_ai=True: {},
+        signal_fn=lambda db_obj, settings, limit=5, include_crtsh=False: 4,
+        cluster_fn=lambda db_obj, min_size=2: [object(), object()],
+    )
+    assert stats.signals_enriched == 4
+    assert stats.clusters_built == 2
+    assert stats.errors == []

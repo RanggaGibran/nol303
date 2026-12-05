@@ -102,6 +102,15 @@ def normalize_url(raw_url: str) -> NormalizedURL:
     )
 
 
+def normalize_seed_domain(raw_domain_or_url: str) -> str:
+    """Normalize URL or host into Hackathon 303 seed_domain format (lowercase, no www/path/port)."""
+    cleaned = raw_domain_or_url.strip()
+    if not cleaned:
+        raise InvalidURLError("empty seed domain")
+    target = cleaned if "://" in cleaned else f"https://{cleaned}"
+    return normalize_url(target).host
+
+
 def urls_to_canonical_keys(raw_urls: list[str]) -> list[str]:
     """Convert raw URLs or pre-canonical keys into normalized canonical_key strings."""
     keys: list[str] = []

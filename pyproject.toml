@@ -11,7 +11,9 @@ requires-python = ">=3.11"
 dependencies = [
     "beautifulsoup4>=4.12",
     "fastapi>=0.110",
+    "fpdf2>=2.8",
     "httpx>=0.27",
+    "pillow>=10.0",
     "python-dotenv>=1.0",
     "tldextract>=5.1",
     "uvicorn>=0.29",
@@ -19,6 +21,7 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = [
+    "pypdf>=4.0",
     "pytest>=8.0",
 ]
 

@@ -5,6 +5,7 @@ import threading
 from dataclasses import dataclass, field
 from typing import Callable
 
+from nol303.clustering import rebuild_clusters
 from nol303.config import Settings
 from nol303.discovery import (
     DEFAULT_CRTSH_KEYWORDS,
@@ -17,6 +18,7 @@ from nol303.discovery import (
     expand_mirrors,
     ingest_items,
 )
+from nol303.evidence import harvest_domain_signals
 from nol303.normalizer import urls_to_canonical_keys
 from nol303.storage import Database
 from nol303.verifier import run_verification
@@ -30,6 +32,8 @@ class CycleStats:
     inserted_by_source: dict[str, int] = field(default_factory=dict)
     verified_counts: dict[str, int] = field(default_factory=dict)
     errors: list[str] = field(default_factory=list)
+    signals_enriched: int = 0
+    clusters_built: int = 0
 
 
 def pick_rotating_slice(
@@ -54,12 +58,15 @@ def run_auto_cycle(
     urlscan_limit: int = 25,
     mirror_limit: int = 10,
     verify_limit: int = 100,
+    signal_limit: int = 0,
     use_ai: bool = True,
     crtsh_fn: Callable[..., list[DiscoveryItem]] | None = None,
     urlscan_fn: Callable[..., list[DiscoveryItem]] | None = None,
     mirrors_fn: Callable[..., list[DiscoveryItem]] | None = None,
     search_fn: Callable[..., list[DiscoveryItem]] | None = None,
     verify_fn: Callable[..., dict[str, int]] | None = None,
+    signal_fn: Callable[..., int] | None = None,
+    cluster_fn: Callable[..., list[object]] | None = None,
 ) -> CycleStats:
     """Execute one fault-isolated OSINT discovery + C++ probe verification cycle."""
     db.release_expired_batches()
@@ -117,11 +124,25 @@ def run_auto_cycle(
     except Exception as exc:
         errors.append(f"verify: {exc}")
 
+    signals_enriched = 0
+    clusters_built = 0
+    if signal_limit > 0 or signal_fn is not None:
+        run_signal = signal_fn or harvest_domain_signals
+        run_cluster = cluster_fn or rebuild_clusters
+        try:
+            signals_enriched = run_signal(db, settings, limit=max(1, signal_limit), include_crtsh=False)
+            if signals_enriched > 0:
+                clusters_built = len(run_cluster(db, min_size=2))
+        except Exception as exc:
+            errors.append(f"signals: {exc}")
+
     return CycleStats(
         cycle=cycle_index + 1,
         inserted_by_source=inserted_by_source,
         verified_counts=verified_counts,
         errors=errors,
+        signals_enriched=signals_enriched,
+        clusters_built=clusters_built,
     )
 
 
@@ -137,12 +158,15 @@ def run_auto_loop(
     urlscan_limit: int = 25,
     mirror_limit: int = 10,
     verify_limit: int = 100,
+    signal_limit: int = 0,
     use_ai: bool = True,
     crtsh_fn: Callable[..., list[DiscoveryItem]] | None = None,
     urlscan_fn: Callable[..., list[DiscoveryItem]] | None = None,
     mirrors_fn: Callable[..., list[DiscoveryItem]] | None = None,
     search_fn: Callable[..., list[DiscoveryItem]] | None = None,
     verify_fn: Callable[..., dict[str, int]] | None = None,
+    signal_fn: Callable[..., int] | None = None,
+    cluster_fn: Callable[..., list[object]] | None = None,
 ) -> list[CycleStats]:
     """Run automated discovery and verification cycles until stopped or max_cycles reached."""
     stopper = stop_event if stop_event is not None else threading.Event()
@@ -159,12 +183,15 @@ def run_auto_loop(
             urlscan_limit=urlscan_limit,
             mirror_limit=mirror_limit,
             verify_limit=verify_limit,
+            signal_limit=signal_limit,
             use_ai=use_ai,
             crtsh_fn=crtsh_fn,
             urlscan_fn=urlscan_fn,
             mirrors_fn=mirrors_fn,
             search_fn=search_fn,
             verify_fn=verify_fn,
+            signal_fn=signal_fn,
+            cluster_fn=cluster_fn,
         )
         # Drain pending discovered queue quickly without sleeping if backlog remains.
         for _ in range(2):

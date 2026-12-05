@@ -1,0 +1,108 @@
+import json
+from pathlib import Path
+
+from PIL import Image
+from pypdf import PdfReader
+
+from nol303.dossier import OFFICIAL_ITEM_POINTS, build_submission_bundle
+from nol303.storage import ClusterRecord
+
+
+def test_build_submission_bundle_generates_synced_claims_and_text_pdf(tmp_path: Path):
+    shot = tmp_path / "home.png"
+    Image.new("RGB", (800, 450), color=(30, 40, 50)).save(shot)
+
+    cluster = ClusterRecord(
+        cluster_id="CL-0001",
+        lead_domain="contoh-slot123.xyz",
+        members=["contoh-slot123.xyz", "slot123-login.com", "slot123-rtp.net"],
+        member_count=3,
+        signal_classes=["content_tracker", "certificate", "infrastructure"],
+        shared_evidence={"favicon_mmh3": [-1288473911], "trackers": ["G-7XK9QW2LMP"], "ns_pair": ["ns1.cf.net,ns2.cf.net"]},
+        provisional_score=18,
+        updated_at="2026-12-05T14:20:00+07:00",
+    )
+
+    evidence = {
+        "seed_domain": "contoh-slot123.xyz",
+        "category_claim": "judol",
+        "found_at": "2026-12-05T14:20:00+07:00",
+        "http_status": 200,
+        "response_headers": {"server": "cloudflare", "content-type": "text/html"},
+        "a_records": ["104.21.44.18"],
+        "ns_records": ["dana.ns.cloudflare.com", "west.ns.cloudflare.com"],
+        "tls_issuer": "Let's Encrypt",
+        "registrar": "Namecheap, Inc.",
+        "abuse_email": "abuse@namecheap.com",
+        "urlscan_permalink": "https://urlscan.io/result/8f3c21a4/",
+        "title": "SLOT123 | Slot Gacor Maxwin",
+        "keywords": ["slot", "gacor", "maxwin", "rtp", "deposit", "withdraw"],
+        "providers": ["pragmatic", "pg soft"],
+        "pasaran": ["singapore", "hongkong"],
+        "quotes": ["Slot Gacor Hari Ini WD Cepat 1 Menit", "Minimal Deposit Rp10.000"],
+        "cms_hints": ["Cloudflare CDN"],
+        "mirror_domains": ["slot123-login.com", "slot123-rtp.net"],
+        "favicon_mmh3": -1288473911,
+        "tracker_ids": ["G-7XK9QW2LMP", "ca-pub-4192837561029384"],
+        "adsense_ids": ["ca-pub-4192837561029384"],
+        "affiliate_params": ["clickid"],
+        "sponsored_links": True,
+        "redirect_hops": ["https://go.link/abc", "https://contoh-slot123.xyz/"],
+        "san_domains": ["contoh-slot123.xyz", "slot123-login.com"],
+        "payments": {
+            "banks": [{"bank": "BCA", "account": "7390118842", "owner": "PT Sinar"}],
+            "ewallets": [{"provider": "DANA", "number": "081288991122", "owner": "SLOT123"}],
+            "qris_nmids": ["ID2024339812001"],
+            "va_prefixes": ["3901"],
+            "min_deposit": "Rp10.000",
+        },
+        "legal_claims": ["Berlisensi resmi PAGCOR", "18+"],
+        "deep_public": {"git": {"exposed": False}, "env": {"exposed": False}},
+        "isp_blocked": False,
+        "screenshots": {"home": str(shot)},
+        "cluster": cluster,
+        "tools_used": ["nol303-probe", "crt.sh", "urlscan.io"],
+        "ai_used": [],
+        "abuse_tickets": [{"target": "Namecheap", "ref_id": "HS-2291-XYZ", "type": "ACT_TICKET"}],
+    }
+
+    res = build_submission_bundle(
+        evidence,
+        output_dir=tmp_path / "sub1",
+        team="Garuda Null",
+        contact="ketua@example.com",
+        submission_id="SUB-000123",
+    )
+
+    claims_path = Path(res["claims_path"])
+    pdf_path = Path(res["pdf_path"])
+    assert claims_path.is_file() and pdf_path.is_file()
+    assert pdf_path.stat().st_size <= 25 * 1024 * 1024
+
+    claims_data = json.loads(claims_path.read_text(encoding="utf-8"))
+    assert claims_data["submission_id"] == "SUB-000123"
+    assert claims_data["seed_domain"] == "contoh-slot123.xyz"
+    item_codes = {c["item_code"] for c in claims_data["claims"]}
+    assert item_codes.issubset(set(OFFICIAL_ITEM_POINTS))
+    assert "EVID_BASIC" in item_codes
+    assert "KLASTER_SIG2" in item_codes
+    assert "KLASTER_3" in item_codes
+    assert "PAY_BANK" in item_codes
+    assert "PAY_QRIS" in item_codes
+    assert "PAY_VA" in item_codes
+    assert "ADS_NETWORK" in item_codes
+    assert "DEEP_ENV" not in item_codes
+    assert res["capped_score"] == 20
+
+    reader = PdfReader(str(pdf_path))
+    assert len(reader.pages) >= 5
+    page2_text = reader.pages[1].extract_text()
+    assert "SUB-000123" in page2_text
+    assert "contoh-slot123.xyz" in page2_text
+
+    # Every claimed item's evidence_page must map to a valid PDF page containing its section content.
+    for claim in claims_data["claims"]:
+        pg = claim["evidence_page"]
+        assert 1 <= pg <= len(reader.pages)
+        page_text = reader.pages[pg - 1].extract_text()
+        assert len(page_text.strip()) > 30

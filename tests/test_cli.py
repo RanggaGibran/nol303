@@ -119,3 +119,68 @@ def test_cli_report_and_auto_once(tmp_path: Path, capsys, monkeypatch: pytest.Mo
     assert main(["--db", str(db_path), "report", "--json"]) == 0
     out_json = capsys.readouterr().out
     assert '"total_scan_runs"' in out_json
+
+
+def test_cli_clusters_and_dossier_generation(tmp_path: Path, capsys, monkeypatch: pytest.MonkeyPatch):
+    import nol303.cli as cli_mod
+
+    db_path = tmp_path / "cli_h303.db"
+    out_dir = tmp_path / "dossier_out"
+    db = Database(db_path)
+    db.init_schema()
+    db.upsert_domain_signal(
+        "seed1.xyz",
+        seed_url="https://seed1.xyz",
+        favicon_mmh3=-12345,
+        tracker_ids=["G-AAA111"],
+        san_domains=["seed1.xyz", "seed2.xyz", "seed3.xyz"],
+    )
+    db.upsert_domain_signal(
+        "seed2.xyz",
+        seed_url="https://seed2.xyz",
+        favicon_mmh3=-12345,
+        tracker_ids=["G-AAA111"],
+        san_domains=["seed1.xyz", "seed2.xyz", "seed3.xyz"],
+    )
+    db.upsert_domain_signal(
+        "seed3.xyz",
+        seed_url="https://seed3.xyz",
+        favicon_mmh3=-12345,
+        tracker_ids=[],
+        san_domains=["seed1.xyz", "seed2.xyz", "seed3.xyz"],
+    )
+
+    assert main(["--db", str(db_path), "clusters", "--min-size", "3"]) == 0
+    cl_out = capsys.readouterr().out
+    assert "CL-0001" in cl_out
+    assert "seed1.xyz" in cl_out
+
+    def fake_collect(seed, **kwargs):
+        return {
+            "seed_domain": "seed1.xyz",
+            "category_claim": "judol",
+            "found_at": "2026-12-05T10:00:00+07:00",
+            "http_status": 200,
+            "response_headers": {"server": "cloudflare"},
+            "a_records": ["1.2.3.4"],
+            "ns_records": ["ns1.cf.net"],
+            "keywords": ["slot", "gacor"],
+            "quotes": ["Slot Gacor Hari Ini"],
+            "mirror_domains": [],
+            "tracker_ids": ["G-AAA111"],
+            "payments": {},
+            "legal_claims": [],
+            "deep_public": {},
+            "isp_blocked": False,
+            "screenshots": {},
+            "cluster": db.get_cluster_for_domain("seed1.xyz"),
+            "tools_used": ["nol303-probe"],
+            "ai_used": [],
+        }
+
+    monkeypatch.setattr(cli_mod, "collect_seed_evidence", fake_collect)
+    assert main(["--db", str(db_path), "dossier", "seed1.xyz", "--out-dir", str(out_dir), "--no-screenshot"]) == 0
+    dos_out = capsys.readouterr().out
+    assert "SUB-" in dos_out
+    assert (out_dir / "claims.json").is_file()
+    assert (out_dir / "dossier.pdf").is_file()

@@ -386,3 +386,64 @@ def test_claim_batch_deduplicates_by_host_prefers_root_and_skips_held_hosts(tmp_
     db.mark_batch(b1.batch_id, status="submitted")
     b2 = db.claim_batch("solo", size=20, max_per_root=2)
     assert b2.items == []
+
+
+def test_domain_signals_clusters_and_submission_quota(tmp_path: Path):
+    from datetime import datetime, timedelta, timezone
+
+    db = Database(tmp_path / "h303.db")
+    db.init_schema()
+    u1 = normalize_url("https://m.alfa-slot1.xyz")
+    u2 = normalize_url("https://beta-slot1.xyz")
+    db.upsert_candidates([(u1, "urlscan", None), (u2, "urlscan", None)])
+    for u in (u1, u2):
+        db.save_verification(
+            u.canonical_key,
+            status="verified_positive",
+            category="judol",
+            confidence=0.95,
+            reason="judol",
+            isp_blocked=False,
+            is_redirector=False,
+            network_stage="ok",
+            http_status=200,
+            final_url=u.submit_url,
+        )
+
+    pending = db.list_positive_roots_for_enrichment(limit=10)
+    assert {p["root_domain"] for p in pending} == {"alfa-slot1.xyz", "beta-slot1.xyz"}
+
+    db.upsert_domain_signal(
+        "alfa-slot1.xyz",
+        seed_url="https://m.alfa-slot1.xyz",
+        category="judol",
+        favicon_mmh3=-1288473911,
+        tracker_ids=["G-TEST123"],
+        san_domains=["alfa-slot1.xyz", "beta-slot1.xyz"],
+        ns_pair="ns1.cf.net,ns2.cf.net",
+        ips=["1.2.3.4"],
+        mirror_domains=["beta-slot1.xyz"],
+        signals={"keywords": ["gacor", "maxwin"]},
+    )
+    sig = db.get_domain_signal("alfa-slot1.xyz")
+    assert sig is not None
+    assert sig.favicon_mmh3 == -1288473911
+    assert sig.tracker_ids == ["G-TEST123"]
+    assert db.list_positive_roots_for_enrichment(limit=10) == [
+        {"root_domain": "beta-slot1.xyz", "submit_url": "https://beta-slot1.xyz", "category": "judol", "isp_blocked": 0, "is_redirector": 0}
+    ]
+
+    sub_id = db.record_dossier_submission(
+        "alfa-slot1.xyz",
+        submission_id="SUB-000001",
+        cluster_id="CL-0001",
+        provisional_score=14,
+        claims_path="output/claims.json",
+        pdf_path="output/dossier.pdf",
+    )
+    now = datetime.now(timezone.utc)
+    db.mark_dossier_submitted(sub_id, submitted_at=(now - timedelta(seconds=120)).isoformat(timespec="seconds"))
+    quota = db.get_submission_quota_status(now_iso=now.isoformat(timespec="seconds"))
+    assert quota["submitted_count"] == 1
+    assert quota["full_point_remaining"] == 59
+    assert 175 <= quota["cooldown_seconds_remaining"] <= 185

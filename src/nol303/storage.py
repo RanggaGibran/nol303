@@ -59,6 +59,52 @@ class BatchResult:
     items: list[CandidateRecord]
 
 
+@dataclass(frozen=True)
+class DomainSignalRecord:
+    """Harvested passive OSINT signals and evidence metadata per root_domain."""
+
+    root_domain: str
+    seed_url: str
+    category: str
+    favicon_mmh3: int | None
+    tracker_ids: list[str]
+    san_domains: list[str]
+    ns_pair: str | None
+    ips: list[str]
+    mirror_domains: list[str]
+    signals: dict[str, object]
+    updated_at: str
+
+
+@dataclass(frozen=True)
+class ClusterRecord:
+    """Multi-class domain cluster grouping distinct root domains."""
+
+    cluster_id: str
+    lead_domain: str
+    members: list[str]
+    member_count: int
+    signal_classes: list[str]
+    shared_evidence: dict[str, object]
+    provisional_score: int
+    updated_at: str
+
+
+@dataclass(frozen=True)
+class SubmissionRecord:
+    """Generated or submitted Hackathon 303 dossier entry."""
+
+    submission_id: str
+    seed_domain: str
+    cluster_id: str | None
+    status: str
+    provisional_score: int
+    claims_path: str | None
+    pdf_path: str | None
+    created_at: str
+    submitted_at: str | None
+
+
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS batches (
     batch_id TEXT PRIMARY KEY,
@@ -112,7 +158,87 @@ CREATE TABLE IF NOT EXISTS scan_runs (
     notes TEXT,
     created_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS domain_signals (
+    root_domain TEXT PRIMARY KEY,
+    seed_url TEXT NOT NULL,
+    category TEXT NOT NULL DEFAULT 'judol',
+    favicon_mmh3 INTEGER,
+    tracker_ids_json TEXT NOT NULL DEFAULT '[]',
+    san_domains_json TEXT NOT NULL DEFAULT '[]',
+    ns_pair TEXT,
+    ips_json TEXT NOT NULL DEFAULT '[]',
+    mirror_domains_json TEXT NOT NULL DEFAULT '[]',
+    signals_json TEXT NOT NULL DEFAULT '{}',
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS clusters (
+    cluster_id TEXT PRIMARY KEY,
+    lead_domain TEXT NOT NULL,
+    members_json TEXT NOT NULL,
+    member_count INTEGER NOT NULL,
+    signal_classes_json TEXT NOT NULL,
+    shared_evidence_json TEXT NOT NULL,
+    provisional_score INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS dossier_submissions (
+    submission_id TEXT PRIMARY KEY,
+    seed_domain TEXT NOT NULL,
+    cluster_id TEXT,
+    status TEXT NOT NULL DEFAULT 'draft',
+    provisional_score INTEGER NOT NULL DEFAULT 0,
+    claims_path TEXT,
+    pdf_path TEXT,
+    created_at TEXT NOT NULL,
+    submitted_at TEXT
+);
 """
+
+
+def _row_to_domain_signal(row: sqlite3.Row) -> DomainSignalRecord:
+    return DomainSignalRecord(
+        root_domain=str(row["root_domain"]),
+        seed_url=str(row["seed_url"]),
+        category=str(row["category"] or "judol"),
+        favicon_mmh3=int(row["favicon_mmh3"]) if row["favicon_mmh3"] is not None else None,
+        tracker_ids=json.loads(row["tracker_ids_json"] or "[]"),
+        san_domains=json.loads(row["san_domains_json"] or "[]"),
+        ns_pair=row["ns_pair"],
+        ips=json.loads(row["ips_json"] or "[]"),
+        mirror_domains=json.loads(row["mirror_domains_json"] or "[]"),
+        signals=json.loads(row["signals_json"] or "{}"),
+        updated_at=str(row["updated_at"]),
+    )
+
+
+def _row_to_cluster(row: sqlite3.Row) -> ClusterRecord:
+    return ClusterRecord(
+        cluster_id=str(row["cluster_id"]),
+        lead_domain=str(row["lead_domain"]),
+        members=json.loads(row["members_json"] or "[]"),
+        member_count=int(row["member_count"]),
+        signal_classes=json.loads(row["signal_classes_json"] or "[]"),
+        shared_evidence=json.loads(row["shared_evidence_json"] or "{}"),
+        provisional_score=int(row["provisional_score"] or 0),
+        updated_at=str(row["updated_at"]),
+    )
+
+
+def _row_to_submission(row: sqlite3.Row) -> SubmissionRecord:
+    return SubmissionRecord(
+        submission_id=str(row["submission_id"]),
+        seed_domain=str(row["seed_domain"]),
+        cluster_id=row["cluster_id"],
+        status=str(row["status"]),
+        provisional_score=int(row["provisional_score"] or 0),
+        claims_path=row["claims_path"],
+        pdf_path=row["pdf_path"],
+        created_at=str(row["created_at"]),
+        submitted_at=row["submitted_at"],
+    )
 
 
 def _row_to_candidate(row: sqlite3.Row) -> CandidateRecord:
@@ -745,4 +871,257 @@ class Database:
             },
             "batches_by_status": {r["status"]: int(r["cnt"]) for r in batch_rows},
             "total_scan_runs": int(scan_row["cnt"] if scan_row else 0),
+        }
+
+    def upsert_domain_signal(
+        self,
+        root_domain: str,
+        *,
+        seed_url: str,
+        category: str = "judol",
+        favicon_mmh3: int | None = None,
+        tracker_ids: list[str] | None = None,
+        san_domains: list[str] | None = None,
+        ns_pair: str | None = None,
+        ips: list[str] | None = None,
+        mirror_domains: list[str] | None = None,
+        signals: dict[str, object] | None = None,
+    ) -> None:
+        now = _utc_now()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO domain_signals (
+                    root_domain, seed_url, category, favicon_mmh3,
+                    tracker_ids_json, san_domains_json, ns_pair, ips_json,
+                    mirror_domains_json, signals_json, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(root_domain) DO UPDATE SET
+                    seed_url = excluded.seed_url,
+                    category = excluded.category,
+                    favicon_mmh3 = COALESCE(excluded.favicon_mmh3, domain_signals.favicon_mmh3),
+                    tracker_ids_json = excluded.tracker_ids_json,
+                    san_domains_json = excluded.san_domains_json,
+                    ns_pair = COALESCE(excluded.ns_pair, domain_signals.ns_pair),
+                    ips_json = excluded.ips_json,
+                    mirror_domains_json = excluded.mirror_domains_json,
+                    signals_json = excluded.signals_json,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    root_domain.lower().strip(),
+                    seed_url,
+                    category,
+                    favicon_mmh3,
+                    json.dumps(sorted(set(tracker_ids or []))),
+                    json.dumps(sorted({d.lower().strip() for d in (san_domains or []) if d})),
+                    ns_pair.lower().strip() if ns_pair else None,
+                    json.dumps(sorted(set(ips or []))),
+                    json.dumps(sorted({d.lower().strip() for d in (mirror_domains or []) if d})),
+                    json.dumps(signals or {}),
+                    now,
+                ),
+            )
+
+    def get_domain_signal(self, root_domain: str) -> DomainSignalRecord | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM domain_signals WHERE root_domain = ?",
+                (root_domain.lower().strip(),),
+            ).fetchone()
+        return _row_to_domain_signal(row) if row is not None else None
+
+    def list_domain_signals(self, limit: int = 5000) -> list[DomainSignalRecord]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM domain_signals ORDER BY updated_at DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        return [_row_to_domain_signal(r) for r in rows]
+
+    def list_positive_roots_for_enrichment(
+        self, limit: int = 100, refresh_hours: int = 24
+    ) -> list[dict[str, object]]:
+        cutoff = (datetime.now(timezone.utc) - timedelta(hours=refresh_hours)).isoformat(timespec="seconds")
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                WITH ranked AS (
+                    SELECT root_domain,
+                           submit_url,
+                           COALESCE(category, 'judol') AS category,
+                           isp_blocked,
+                           is_redirector,
+                           ROW_NUMBER() OVER (
+                               PARTITION BY root_domain
+                               ORDER BY isp_blocked ASC,
+                                        is_redirector ASC,
+                                        CASE WHEN instr(canonical_key, '/') = 0 THEN 0 ELSE 1 END ASC,
+                                        confidence DESC,
+                                        created_at ASC
+                           ) AS rn
+                    FROM candidates
+                    WHERE status = 'verified_positive'
+                )
+                SELECT r.root_domain, r.submit_url, r.category, r.isp_blocked, r.is_redirector
+                FROM ranked r
+                LEFT JOIN domain_signals ds ON ds.root_domain = r.root_domain
+                WHERE r.rn = 1
+                  AND (ds.root_domain IS NULL OR ds.updated_at < ?)
+                ORDER BY r.isp_blocked ASC, r.is_redirector ASC, r.root_domain ASC
+                LIMIT ?
+                """,
+                (cutoff, limit),
+            ).fetchall()
+        return [
+            {
+                "root_domain": str(row["root_domain"]),
+                "submit_url": str(row["submit_url"]),
+                "category": str(row["category"]),
+                "isp_blocked": int(row["isp_blocked"]),
+                "is_redirector": int(row["is_redirector"]),
+            }
+            for row in rows
+        ]
+
+    def save_clusters(self, cluster_list: list[ClusterRecord]) -> int:
+        with self._connect(isolation_level=None) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute("DELETE FROM clusters")
+            for cl in cluster_list:
+                conn.execute(
+                    """
+                    INSERT INTO clusters (
+                        cluster_id, lead_domain, members_json, member_count,
+                        signal_classes_json, shared_evidence_json, provisional_score, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        cl.cluster_id,
+                        cl.lead_domain,
+                        json.dumps(cl.members),
+                        cl.member_count,
+                        json.dumps(cl.signal_classes),
+                        json.dumps(cl.shared_evidence),
+                        cl.provisional_score,
+                        cl.updated_at,
+                    ),
+                )
+            conn.commit()
+        return len(cluster_list)
+
+    def list_clusters(self, min_size: int = 1, limit: int = 50) -> list[ClusterRecord]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM clusters
+                WHERE member_count >= ?
+                ORDER BY provisional_score DESC, member_count DESC, cluster_id ASC
+                LIMIT ?
+                """,
+                (min_size, limit),
+            ).fetchall()
+        return [_row_to_cluster(r) for r in rows]
+
+    def get_cluster_for_domain(self, root_domain: str) -> ClusterRecord | None:
+        target = root_domain.lower().strip()
+        for cl in self.list_clusters(min_size=1, limit=500):
+            if target in cl.members:
+                return cl
+        return None
+
+    def record_dossier_submission(
+        self,
+        seed_domain: str,
+        *,
+        submission_id: str | None = None,
+        cluster_id: str | None = None,
+        provisional_score: int = 0,
+        claims_path: str | None = None,
+        pdf_path: str | None = None,
+        status: str = "draft",
+    ) -> str:
+        now = _utc_now()
+        sub_id = submission_id or f"SUB-{uuid.uuid4().hex[:6].upper()}"
+        submitted_at = now if status == "submitted" else None
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO dossier_submissions (
+                    submission_id, seed_domain, cluster_id, status,
+                    provisional_score, claims_path, pdf_path, created_at, submitted_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(submission_id) DO UPDATE SET
+                    seed_domain = excluded.seed_domain,
+                    cluster_id = excluded.cluster_id,
+                    status = excluded.status,
+                    provisional_score = excluded.provisional_score,
+                    claims_path = excluded.claims_path,
+                    pdf_path = excluded.pdf_path,
+                    submitted_at = COALESCE(excluded.submitted_at, dossier_submissions.submitted_at)
+                """,
+                (
+                    sub_id,
+                    seed_domain.lower().strip(),
+                    cluster_id,
+                    status,
+                    provisional_score,
+                    claims_path,
+                    pdf_path,
+                    now,
+                    submitted_at,
+                ),
+            )
+        return sub_id
+
+    def mark_dossier_submitted(self, submission_id: str, submitted_at: str | None = None) -> None:
+        ts = submitted_at or _utc_now()
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                UPDATE dossier_submissions
+                SET status = 'submitted', submitted_at = ?
+                WHERE submission_id = ?
+                """,
+                (ts, submission_id),
+            )
+            if cur.rowcount == 0:
+                raise KeyError(f"Unknown dossier submission: {submission_id}")
+
+    def list_dossier_submissions(self, limit: int = 50) -> list[SubmissionRecord]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM dossier_submissions ORDER BY created_at DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        return [_row_to_submission(r) for r in rows]
+
+    def get_submission_quota_status(self, now_iso: str | None = None) -> dict[str, int]:
+        now_dt = datetime.fromisoformat(now_iso) if now_iso else datetime.now(timezone.utc)
+        if now_dt.tzinfo is None:
+            now_dt = now_dt.replace(tzinfo=timezone.utc)
+        with self._connect() as conn:
+            cnt_row = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM dossier_submissions WHERE status = 'submitted'"
+            ).fetchone()
+            last_row = conn.execute(
+                """
+                SELECT submitted_at FROM dossier_submissions
+                WHERE status = 'submitted' AND submitted_at IS NOT NULL
+                ORDER BY submitted_at DESC LIMIT 1
+                """
+            ).fetchone()
+        submitted_count = int(cnt_row["cnt"] if cnt_row else 0)
+        cooldown_left = 0
+        if last_row and last_row["submitted_at"]:
+            last_dt = datetime.fromisoformat(str(last_row["submitted_at"]))
+            if last_dt.tzinfo is None:
+                last_dt = last_dt.replace(tzinfo=timezone.utc)
+            elapsed = (now_dt - last_dt).total_seconds()
+            cooldown_left = max(0, int(300 - elapsed))
+        return {
+            "submitted_count": submitted_count,
+            "full_point_limit": 60,
+            "full_point_remaining": max(0, 60 - submitted_count),
+            "cooldown_seconds_remaining": cooldown_left,
         }

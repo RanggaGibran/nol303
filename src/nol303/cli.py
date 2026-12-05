@@ -9,6 +9,7 @@ from pathlib import Path
 import uvicorn
 
 from nol303.automation import CycleStats, format_report, run_auto_loop
+from nol303.clustering import rebuild_clusters
 from nol303.config import load_settings
 from nol303.discovery import (
     discover_crtsh,
@@ -18,7 +19,9 @@ from nol303.discovery import (
     ingest_items,
     parse_url_file,
 )
-from nol303.normalizer import urls_to_canonical_keys
+from nol303.dossier import build_submission_bundle
+from nol303.evidence import collect_seed_evidence, harvest_domain_signals
+from nol303.normalizer import normalize_seed_domain, urls_to_canonical_keys
 from nol303.server import create_app
 from nol303.storage import Database
 from nol303.verifier import run_verification
@@ -76,12 +79,34 @@ def build_parser() -> argparse.ArgumentParser:
     p_auto.add_argument("--urlscan-limit", type=int, default=25)
     p_auto.add_argument("--mirror-limit", type=int, default=10)
     p_auto.add_argument("--verify-limit", type=int, default=100)
+    p_auto.add_argument("--signal-limit", type=int, default=10)
     p_auto.add_argument("--once", action="store_true")
     p_auto.add_argument("--no-ai", action="store_true")
 
     p_rep = sub.add_parser("report", help="Generate factual summary report from SQLite")
     p_rep.add_argument("--json", action="store_true")
     p_rep.add_argument("--out", type=Path, default=None)
+
+    p_enr = sub.add_parser("enrich-signals", help="Harvest cluster signals (favicon, trackers, DNS, SAN) from positive roots")
+    p_enr.add_argument("--limit", type=int, default=50)
+    p_enr.add_argument("--no-crtsh", action="store_true")
+    p_enr.add_argument("--min-cluster-size", type=int, default=2)
+
+    p_cls = sub.add_parser("clusters", help="Rebuild and list multi-class operator clusters")
+    p_cls.add_argument("--min-size", type=int, default=2)
+    p_cls.add_argument("--limit", type=int, default=20)
+    p_cls.add_argument("--no-rebuild", action="store_true")
+
+    p_dos = sub.add_parser("dossier", help="Collect fresh <=24h evidence and generate claims.json + dossier.pdf")
+    p_dos.add_argument("seed_domain", help="Domain or URL to package")
+    p_dos.add_argument("--out-dir", type=Path, default=None)
+    p_dos.add_argument("--category", default=None, choices=["judol", "penipuan", "ilegal_lain", "tidak_yakin"])
+    p_dos.add_argument("--team", default=None)
+    p_dos.add_argument("--contact", default=None)
+    p_dos.add_argument("--abuse-ticket", action="append", default=[])
+    p_dos.add_argument("--aduan-ref", action="append", default=[])
+    p_dos.add_argument("--no-screenshot", action="store_true")
+    p_dos.add_argument("--submit", action="store_true")
 
     return parser
 
@@ -217,7 +242,7 @@ def main(argv: list[str] | None = None) -> int:
         def _print_cycle(cs: CycleStats) -> None:
             print(
                 f"[cycle {cs.cycle}] inserted={cs.inserted_by_source} "
-                f"verified={cs.verified_counts} errors={len(cs.errors)}",
+                f"verified={cs.verified_counts} signals={cs.signals_enriched} clusters={cs.clusters_built} errors={len(cs.errors)}",
                 flush=True,
             )
             for err in cs.errors:
@@ -235,6 +260,7 @@ def main(argv: list[str] | None = None) -> int:
                 urlscan_limit=args.urlscan_limit,
                 mirror_limit=args.mirror_limit,
                 verify_limit=args.verify_limit,
+                signal_limit=args.signal_limit,
                 use_ai=not args.no_ai,
             )
         except KeyboardInterrupt:
@@ -249,6 +275,68 @@ def main(argv: list[str] | None = None) -> int:
         if args.out is not None:
             args.out.write_text(rendered, encoding="utf-8")
         print(rendered, end="" if rendered.endswith("\n") else "\n")
+        return 0
+
+    if args.command == "enrich-signals":
+        db.init_schema()
+        enriched = harvest_domain_signals(db, settings, limit=args.limit, include_crtsh=not args.no_crtsh)
+        built = rebuild_clusters(db, min_size=args.min_cluster_size)
+        print(f"signals_enriched={enriched} clusters={len(built)}")
+        return 0
+
+    if args.command == "clusters":
+        db.init_schema()
+        if not args.no_rebuild:
+            rebuild_clusters(db, min_size=args.min_size)
+        clusters = db.list_clusters(min_size=args.min_size, limit=args.limit)
+        if not clusters:
+            print("Belum ada klaster multi-sinyal terdeteksi. Jalankan enrich-signals terlebih dahulu.")
+            return 0
+        for cl in clusters:
+            preview = ", ".join(cl.members[:5])
+            print(
+                f"{cl.cluster_id} | score~{cl.provisional_score} | domains={cl.member_count} | "
+                f"lead={cl.lead_domain} | classes={','.join(cl.signal_classes)} | sample=[{preview}]"
+            )
+        return 0
+
+    if args.command == "dossier":
+        db.init_schema()
+        seed = normalize_seed_domain(args.seed_domain)
+        out_dir = args.out_dir or (Path("output") / "dossiers" / seed)
+        tickets = [{"target": "Abuse Desk", "ref_id": t} for t in args.abuse_ticket if t.strip()]
+        aduans = [{"target": "Komdigi", "ref_id": a} for a in args.aduan_ref if a.strip()]
+        evidence = collect_seed_evidence(
+            seed,
+            settings=settings,
+            db=db,
+            out_dir=out_dir,
+            take_screenshots=not args.no_screenshot,
+            category_claim=args.category,
+            abuse_tickets=tickets,
+            aduan_refs=aduans,
+        )
+        res = build_submission_bundle(
+            evidence,
+            output_dir=out_dir,
+            team=args.team or settings.team_name,
+            contact=args.contact if args.contact is not None else settings.team_contact,
+        )
+        cluster = evidence.get("cluster")
+        db.record_dossier_submission(
+            seed,
+            submission_id=res["submission_id"],
+            cluster_id=cluster.cluster_id if cluster else None,
+            provisional_score=int(res["capped_score"]),
+            claims_path=str(res["claims_path"]),
+            pdf_path=str(res["pdf_path"]),
+            status="submitted" if args.submit else "draft",
+        )
+        print(f"submission_id: {res['submission_id']}")
+        print(f"seed_domain: {res['seed_domain']}")
+        print(f"score: raw={res['raw_score']} capped={res['capped_score']}")
+        print(f"claims_json: {res['claims_path']}")
+        print(f"dossier_pdf: {res['pdf_path']} ({res['pdf_bytes']} bytes)")
         return 0
 
     return 1

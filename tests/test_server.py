@@ -119,3 +119,67 @@ def test_server_claim_deduplicates_same_host_across_batches(tmp_path: Path):
 
     b2 = client.post("/api/batches/claim", json={"claimed_by": "solo", "size": 20}).json()
     assert b2["urls"] == []
+
+
+def test_server_clusters_and_dossier_endpoints(tmp_path: Path):
+    from nol303.dossier import build_submission_bundle
+
+    db_path = tmp_path / "srv_h303.db"
+    db = Database(db_path)
+    db.init_schema()
+    db.upsert_domain_signal("alpha.xyz", seed_url="https://alpha.xyz", favicon_mmh3=-111, tracker_ids=["G-1"])
+    db.upsert_domain_signal("beta.xyz", seed_url="https://beta.xyz", favicon_mmh3=-111, tracker_ids=["G-1"])
+    db.upsert_domain_signal(
+        "gamma.xyz", seed_url="https://gamma.xyz", favicon_mmh3=-111, san_domains=["alpha.xyz", "gamma.xyz"]
+    )
+
+    def fake_dossier_builder(db_obj, settings, seed_domain, out_dir, **kwargs):
+        cl = db_obj.get_cluster_for_domain(seed_domain)
+        ev = {
+            "seed_domain": seed_domain,
+            "category_claim": kwargs.get("category_claim") or "judol",
+            "found_at": "2026-12-05T10:00:00+07:00",
+            "http_status": 200,
+            "response_headers": {"server": "cloudflare"},
+            "a_records": ["1.2.3.4"],
+            "keywords": ["slot", "gacor"],
+            "quotes": ["Slot Gacor"],
+            "mirror_domains": [],
+            "tracker_ids": ["G-1"],
+            "payments": {},
+            "legal_claims": [],
+            "deep_public": {},
+            "isp_blocked": False,
+            "screenshots": {},
+            "cluster": cl,
+            "tools_used": ["nol303-probe"],
+            "ai_used": [],
+        }
+        return build_submission_bundle(ev, output_dir=out_dir, submission_id=kwargs.get("submission_id"))
+
+    client = TestClient(create_app(db_path, dossier_builder=fake_dossier_builder, output_root=tmp_path / "out"))
+
+    reb = client.post("/api/clusters/rebuild", json={"min_size": 3})
+    assert reb.status_code == 200
+    assert len(reb.json()["clusters"]) == 1
+
+    cls_resp = client.get("/api/clusters?min_size=2")
+    assert cls_resp.status_code == 200
+    assert cls_resp.json()["clusters"][0]["cluster_id"] == "CL-0001"
+    assert cls_resp.json()["quota"]["full_point_remaining"] == 60
+
+    gen = client.post("/api/dossier/generate", json={"seed_domain": "alpha.xyz", "take_screenshots": False})
+    assert gen.status_code == 200
+    payload = gen.json()
+    sub_id = payload["submission_id"]
+    assert payload["seed_domain"] == "alpha.xyz"
+    assert payload["capped_score"] >= 8
+
+    assert client.get(f"/api/dossier/{sub_id}/claims.json").status_code == 200
+    pdf_dl = client.get(f"/api/dossier/{sub_id}/dossier.pdf")
+    assert pdf_dl.status_code == 200
+    assert pdf_dl.content.startswith(b"%PDF")
+
+    mark_sub = client.post(f"/api/dossier/{sub_id}/submitted")
+    assert mark_sub.status_code == 200
+    assert client.get("/api/clusters").json()["quota"]["submitted_count"] == 1
