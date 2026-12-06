@@ -2,9 +2,15 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import json
+import os
 import re
+import socket
+import struct
 import subprocess
 import tempfile
+import time
+import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable
@@ -46,6 +52,7 @@ _MIN_DEP_RE = re.compile(r"min(?:imal)?\s*deposit[^\n]{0,25}?(Rp\s?[\d\.,]+)", r
 _PROVIDERS = ("pragmatic", "pg soft", "pgsoft", "habanero", "joker", "spadegaming", "microgaming", "idn")
 _PASARAN = ("singapore", "hongkong", "sydney", "macau", "sgp", "hk", "sdy")
 _QUOTE_MARKERS = ("slot", "gacor", "maxwin", "togel", "toto", "rtp", "deposit", "withdraw", "wd", "qris", "bonus")
+_STRONG_MIRROR_MARKERS = ("alternatif", "mirror", "slot", "togel", "gacor", "maxwin", "toto", "rtp", "judol")
 _IGNORED_MIRROR_ROOTS = PUBLIC_SHORTENERS | frozenset(
     {
         "cloudfront.net",
@@ -266,7 +273,11 @@ def extract_html_intelligence(base_url: str, html: str) -> dict[str, object]:
             continue
         if is_non_page_asset_url(abs_url) or target_host in PUBLIC_SHORTENERS or target_root in _IGNORED_MIRROR_ROOTS:
             continue
-        if any(k in anchor_text or k in path_l for k in ("alternatif", "mirror", "daftar", "login", "slot", "togel")):
+        has_strong_mirror = any(k in anchor_text or k in path_l or k in target_host for k in _STRONG_MIRROR_MARKERS)
+        has_auth_mirror = any(k in anchor_text or k in path_l for k in ("daftar", "login")) and (
+            "sponsored" in rel_val or any(k in qs for k in ("ref", "clickid", "aff", "affiliate"))
+        )
+        if has_strong_mirror or has_auth_mirror:
             mirror_domains.add(target_root)
             if abs_url not in mirror_urls:
                 mirror_urls.append(abs_url)
@@ -633,6 +644,191 @@ def capture_screenshot_with_banner(
         canvas.save(out_png, format="PNG", optimize=True)
     return out_png
 
+_BROWSER_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+)
+
+_CHALLENGE_MARKERS = (
+    "vercel security checkpoint",
+    "just a moment...",
+    "checking your browser",
+    "attention required! | cloudflare",
+    "enable javascript and cookies to continue",
+    "pardon our interruption",
+    "ddos-guard",
+    "_incapsula_resource",
+)
+
+_DEAD_MARKERS = (
+    "deployment_not_found",
+    "the deployment could not be found",
+    "404: not_found",
+    "site not found",
+    "this page could not be found",
+    "domain is parked",
+    "this domain is for sale",
+    "this site can't be reached",
+    "default web site page",
+    "account suspended",
+)
+
+
+def is_bot_challenge(status: int, html: str) -> bool:
+    """True when the response is a bot/JS challenge wall rather than usable site content."""
+    if status in (403, 429, 503) and len(html or "") < 60000:
+        return True
+    lowered = (html or "")[:8000].lower()
+    title = ""
+    m = re.search(r"<title[^>]*>(.*?)</title>", lowered, flags=re.S)
+    if m:
+        title = m.group(1)
+    return any(marker in lowered or marker in title for marker in _CHALLENGE_MARKERS)
+
+
+def is_dead_page(status: int, html: str) -> bool:
+    """True when a live-DNS domain actually serves an empty/removed deployment or parked page."""
+    lowered = (html or "").lower()
+    if status in (404, 410) and len(lowered) < 20000:
+        return True
+    return any(marker in lowered for marker in _DEAD_MARKERS)
+
+
+def _free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def _ws_send(sock: socket.socket, text: str) -> None:
+    data = text.encode("utf-8")
+    header = bytearray([0x81])
+    n = len(data)
+    if n < 126:
+        header.append(0x80 | n)
+    elif n < 65536:
+        header.append(0x80 | 126)
+        header += struct.pack(">H", n)
+    else:
+        header.append(0x80 | 127)
+        header += struct.pack(">Q", n)
+    mask = os.urandom(4)
+    header += mask
+    masked = bytes(b ^ mask[i % 4] for i, b in enumerate(data))
+    sock.sendall(bytes(header) + masked)
+
+
+def _ws_recv(sock: socket.socket) -> dict:
+    first = sock.recv(2)
+    if len(first) < 2:
+        return {}
+    length = first[1] & 0x7F
+    if length == 126:
+        length = struct.unpack(">H", sock.recv(2))[0]
+    elif length == 127:
+        length = struct.unpack(">Q", sock.recv(8))[0]
+    buf = b""
+    while len(buf) < length:
+        chunk = sock.recv(length - len(buf))
+        if not chunk:
+            break
+        buf += chunk
+    try:
+        return json.loads(buf.decode("utf-8", "replace"))
+    except ValueError:
+        return {}
+
+
+def render_with_browser(
+    url: str,
+    *,
+    chromium_bin: Path | None = None,
+    timeout: float = 45.0,
+    settle: float = 9.0,
+) -> str:
+    """Render a page via Chrome DevTools Protocol, waiting out JS/bot challenges (Vercel/Cloudflare)."""
+    if chromium_bin is None or not Path(chromium_bin).is_file():
+        return ""
+    port = _free_port()
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmpdir:
+        proc = subprocess.Popen(
+            [
+                str(chromium_bin),
+                "--headless=new",
+                "--disable-gpu",
+                "--no-sandbox",
+                "--hide-scrollbars",
+                "--disable-background-timer-throttling",
+                "--user-data-dir=" + str(Path(tmpdir) / "profile"),
+                f"--remote-debugging-port={port}",
+                "about:blank",
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        try:
+            ws_url = ""
+            for _ in range(120):
+                try:
+                    with urllib.request.urlopen(f"http://127.0.0.1:{port}/json", timeout=1) as r:
+                        tabs = json.loads(r.read())
+                    for tab in tabs:
+                        if tab.get("type") == "page" and tab.get("webSocketDebuggerUrl"):
+                            ws_url = str(tab["webSocketDebuggerUrl"])
+                            break
+                except (OSError, ValueError):
+                    pass
+                if ws_url:
+                    break
+                time.sleep(0.1)
+            if not ws_url:
+                return ""
+
+            parsed = urlsplit(ws_url)
+            host = parsed.hostname or "127.0.0.1"
+            with socket.create_connection((host, parsed.port or 80), timeout=timeout) as sock:
+                key = base64.b64encode(os.urandom(16)).decode()
+                handshake = (
+                    f"GET {parsed.path or '/'} HTTP/1.1\r\nHost: {host}:{parsed.port}\r\n"
+                    f"Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\n"
+                    "Sec-WebSocket-Version: 13\r\n\r\n"
+                )
+                sock.sendall(handshake.encode())
+                resp = b""
+                while b"\r\n\r\n" not in resp:
+                    chunk = sock.recv(4096)
+                    if not chunk:
+                        break
+                    resp += chunk
+                _ws_send(sock, json.dumps({"id": 1, "method": "Page.enable"}))
+                _ws_send(sock, json.dumps({"id": 2, "method": "Page.navigate", "params": {"url": url}}))
+                time.sleep(settle)
+                _ws_send(
+                    sock,
+                    json.dumps(
+                        {
+                            "id": 3,
+                            "method": "Runtime.evaluate",
+                            "params": {"expression": "document.documentElement.outerHTML", "returnByValue": True},
+                        }
+                    ),
+                )
+                deadline = time.time() + 15
+                while time.time() < deadline:
+                    msg = _ws_recv(sock)
+                    if msg.get("id") == 3:
+                        return str(msg.get("result", {}).get("result", {}).get("value") or "")
+            return ""
+        except (OSError, ValueError):
+            return ""
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=4)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=2)
+
 
 def harvest_domain_signals(
     db: Database,
@@ -651,7 +847,7 @@ def harvest_domain_signals(
     http_client = client if client is not None else httpx.Client(
         timeout=settings.http_timeout,
         follow_redirects=True,
-        headers={"User-Agent": "Mozilla/5.0 (compatible; Nol303-OSINT/1.0)"},
+        headers={"User-Agent": _BROWSER_UA, "Accept-Language": "id-ID,id;q=0.9,en;q=0.8"},
     )
     saved = 0
     try:
@@ -717,7 +913,7 @@ def collect_seed_evidence(
     client = http_client if http_client is not None else httpx.Client(
         timeout=settings.http_timeout,
         follow_redirects=True,
-        headers={"User-Agent": "Mozilla/5.0 (compatible; Nol303-OSINT/1.0)"},
+        headers={"User-Agent": _BROWSER_UA, "Accept-Language": "id-ID,id;q=0.9,en;q=0.8"},
     )
 
     try:
@@ -733,6 +929,15 @@ def collect_seed_evidence(
             html = tel.body
         if tel is not None and http_status == 0 and tel.http_status:
             http_status = tel.http_status
+
+        # Sites behind JS/bot challenges (Vercel/Cloudflare) serve a wall to plain HTTP. Render the real page.
+        if (html and is_bot_challenge(http_status, html)) or not html:
+            rendered = render_with_browser(target_url, chromium_bin=settings.chromium_bin)
+            if rendered and not is_bot_challenge(200, rendered):
+                html = rendered
+                http_status = 404 if is_dead_page(404, rendered) else 200
+
+        dead_page = is_dead_page(http_status, html)
 
         if db is not None and (http_status == 0 or http_status >= 400):
             known_sig = db.get_domain_signal(root)
@@ -902,6 +1107,7 @@ def collect_seed_evidence(
             "legal_claims": intel["legal_claims"],
             "deep_public": deep_public,
             "investigation": investigation,
+            "dead_page": dead_page,
             "isp_blocked": bool(tel.isp_dns_mismatch) if tel else False,
             "screenshots": screenshots,
             "cluster": cluster,

@@ -203,3 +203,30 @@ def test_capture_screenshot_with_banner_handles_missing_browser_and_adds_banner(
     assert out is not None and out.is_file()
     with Image.open(out) as im:
         assert im.height > 360
+
+
+def test_extract_html_intelligence_ignores_unrelated_login_or_daftar_links():
+    html = """
+    <html><head><title>Web Desa</title></head><body>
+      <a href="https://fleursplace.com/login">Login Member</a>
+      <a href="https://contoh-blog.org/daftar">Daftar Artikel</a>
+      <a href="https://slot88-mirror.net/login">Login Slot</a>
+      <a href="https://situs-alt.org/go">Link Alternatif</a>
+    </body></html>
+    """
+    intel = extract_html_intelligence("https://target.example/", html)
+    assert "fleursplace.com" not in intel["mirror_domains"]
+    assert "contoh-blog.org" not in intel["mirror_domains"]
+    assert set(intel["mirror_domains"]) == {"slot88-mirror.net", "situs-alt.org"}
+
+
+def test_bot_challenge_and_dead_page_detectors():
+    from nol303.evidence import is_bot_challenge, is_dead_page
+
+    assert is_bot_challenge(403, "<html><title>Vercel Security Checkpoint</title></html>") is True
+    assert is_bot_challenge(200, "<html><title>Just a moment...</title></html>") is True
+    assert is_bot_challenge(200, "<html><title>SLOT88 Gacor</title></html>") is False
+
+    assert is_dead_page(404, "The deployment could not be found on Vercel.\nDEPLOYMENT_NOT_FOUND") is True
+    assert is_dead_page(200, "<html><title>404: NOT_FOUND</title></html>") is True
+    assert is_dead_page(200, "<html><title>SLOT88</title><body>Slot Gacor Maxwin</body></html>") is False

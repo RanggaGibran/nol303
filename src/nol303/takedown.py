@@ -353,9 +353,12 @@ def analyze_takedown_candidates(
         "qris_nmids": list(payments.get("qris_nmids") or []),
         "exposed_paths": exposed_paths,
         "cluster_size": cluster_size,
+        "dead_page": bool(evidence.get("dead_page")),
     }
     primary = ranked[0] if ranked else None
-    if not primary:
+    if evidence.get("dead_page"):
+        headline = "PERINGATAN: halaman tampak mati/404 (mis. DEPLOYMENT_NOT_FOUND). Jangan submit sebagai situs aktif (risiko penalti -2)."
+    elif not primary:
         headline = "Belum ada sinyal yang cukup di cache; jalankan takedown-kit --live untuk mengumpulkan bukti."
     elif primary["rail"] == "payment_gateway":
         headline = f"Titik lemah utama: ekor uang ({primary['summary']}). Serang jalur pembayaran sambil paralel ke registrar."

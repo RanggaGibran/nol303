@@ -315,11 +315,11 @@ def _derive_claims(
 
     investigation = evidence.get("investigation") or {}
     internal = investigation.get("internal_data") or {}
-    if "deep" in pages:
+    if "data" in pages:
         for engine in internal:
             code = _INVESTIGATION_CLAIM_MAP.get(str(engine))
             if code:
-                add_claim(code, "deep")
+                add_claim(code, "data")
     if "identity" in pages:
         legal = investigation.get("legal_inconsistency") or {}
         identity = investigation.get("identity") or {}
@@ -398,7 +398,7 @@ def _render_evidence_sections(pdf: _DossierPDF, evidence: dict[str, Any]) -> dic
 
     # Mirror / Link Alternatif (optional)
     mirrors = evidence.get("mirror_domains") or []
-    if mirrors:
+    if len(mirrors) >= 2:
         pdf.add_page()
         pages["alt"] = pdf.page_no()
         pdf.section_heading(f"{sec}. Link Alternatif & Mirror Teridentifikasi")
@@ -671,7 +671,7 @@ def build_submission_bundle(
     cluster_claim: list[str] = []
     if isinstance(cluster, ClusterRecord):
         cluster_claim = [m for m in cluster.members if m != seed][:15]
-    elif evidence.get("mirror_domains"):
+    elif len(evidence.get("mirror_domains") or []) >= 2:
         cluster_claim = [str(m) for m in evidence["mirror_domains"] if m != seed][:15]
 
     pdf: _DossierPDF | None = None

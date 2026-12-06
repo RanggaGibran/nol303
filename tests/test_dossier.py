@@ -202,3 +202,35 @@ def test_build_submission_bundle_renders_identity_data_and_claimed_investigation
     assert "PAGCOR" in full
     assert "telescope/requests" in full
     assert "deepseek/deepseek-v4.1-flash:uncensored" in full
+
+
+def test_build_submission_bundle_skips_single_mirror_page_and_maps_internal_data_claims(tmp_path: Path):
+    ev = {
+        "seed_domain": "single-mirror.xyz",
+        "category_claim": "judol",
+        "found_at": "2026-12-06T09:00:00+07:00",
+        "http_status": 200,
+        "response_headers": {"server": "nginx"},
+        "a_records": ["1.2.3.4"],
+        "keywords": ["slot", "gacor"],
+        "mirror_domains": ["fleursplace.com"],
+        "investigation": {
+            "identity": {},
+            "legal_inconsistency": {"inconsistent": False, "reasons": [], "licences": []},
+            "internal_data": {
+                "laravel": {"exposed": True, "url": "https://single-mirror.xyz/telescope/requests", "status": 200, "engine": "laravel", "excerpt": '[{"uri":"/deposit"}]'},
+            },
+            "readable_records": ["laravel"],
+        },
+        "tools_used": ["nol303-probe"],
+        "ai_used": ["deepseek/deepseek-v4.1-flash:uncensored via api.netra.sh"],
+    }
+    res = build_submission_bundle(ev, output_dir=tmp_path / "single_mirror", submission_id="SUB-SM")
+    codes = {c["item_code"] for c in res["claims_data"]["claims"]}
+    assert "LINK_ALT" not in codes
+    assert "DEEP_DATA" in codes
+    assert "DEEP_SOURCE" in codes
+    reader = PdfReader(str(res["pdf_path"]))
+    full = "\n".join((p.extract_text() or "") for p in reader.pages)
+    assert "Link Alternatif & Mirror Teridentifikasi" not in full
+    assert "fleursplace.com" not in full
