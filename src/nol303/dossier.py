@@ -5,13 +5,16 @@ import re
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any, Callable
 from urllib.parse import urlsplit
 
 from fpdf import FPDF
 
 from nol303.investigation import mask_pii, redact_secrets_and_pii
 from nol303.storage import ClusterRecord
+
+if TYPE_CHECKING:
+    import httpx
 
 _MAX_CLAIMS_BYTES = 64 * 1024
 _MAX_PDF_BYTES = 25 * 1024 * 1024
@@ -883,4 +886,163 @@ def validate_submission_bundle(
         "claims_bytes": claims_bytes,
         "pdf_bytes": pdf_bytes,
         "pdf_pages": pdf_pages,
+    }
+
+
+def _needs_netra_refresh(claims_path: Path, *, max_age_hours: float = 20.0, now: datetime | None = None) -> tuple[bool, str]:
+    if not claims_path.is_file():
+        return True, "claims_missing"
+    try:
+        data = json.loads(claims_path.read_text(encoding="utf-8"))
+    except Exception:
+        return True, "claims_invalid"
+    ai_used = data.get("ai_used") if isinstance(data.get("ai_used"), list) else []
+    if not ai_used:
+        return True, "ai_used_empty"
+    found_raw = str(data.get("found_at") or "").strip()
+    if not found_raw:
+        return True, "found_at_missing"
+    try:
+        found_dt = datetime.fromisoformat(found_raw)
+        if found_dt.tzinfo is None:
+            found_dt = found_dt.replace(tzinfo=timezone(timedelta(hours=7)))
+        cur = now if now is not None else datetime.now(timezone(timedelta(hours=7)))
+        if cur.tzinfo is None:
+            cur = cur.replace(tzinfo=timezone(timedelta(hours=7)))
+        age_hours = (cur - found_dt).total_seconds() / 3600.0
+        if age_hours > max_age_hours or age_hours < -0.5:
+            return True, "stale_evidence"
+    except ValueError:
+        return True, "found_at_invalid"
+    return False, "already_ready"
+
+
+def refresh_pending_dossiers_with_netra(
+    db: Any,
+    settings: Any,
+    *,
+    limit: int = 50,
+    submission_id: str | None = None,
+    all_drafts: bool = False,
+    take_screenshots: bool = True,
+    force: bool = False,
+    http_client: httpx.Client | None = None,
+    sleep_fn: Callable[[float], None] | None = None,
+) -> dict[str, Any]:
+    """Retry Netra analysis and regenerate pending draft dossiers once Netra has free capacity."""
+    import time
+    from nol303.evidence import collect_seed_evidence
+    from nol303.investigation import probe_netra_capacity
+
+    subs = db.list_dossier_submissions(limit=limit)
+    drafts = [s for s in subs if s.status != "submitted"]
+    if submission_id:
+        drafts = [s for s in drafts if s.submission_id == submission_id]
+
+    selected = []
+    seen_seeds: set[str] = set()
+    for s in drafts:
+        if not all_drafts and not submission_id and s.seed_domain in seen_seeds:
+            continue
+        seen_seeds.add(s.seed_domain)
+        c_path = Path(s.claims_path) if s.claims_path else Path("output/dossiers") / s.submission_id / "claims.json"
+        needs, reason = (True, "forced") if force else _needs_netra_refresh(c_path)
+        if needs:
+            selected.append((s, c_path, reason))
+
+    if not selected:
+        return {
+            "status": "idle",
+            "reason": "no_pending_drafts",
+            "pending": 0,
+            "refreshed": 0,
+            "items": [],
+        }
+
+    ok, probe_reason = probe_netra_capacity(settings, client=http_client)
+    if not ok:
+        return {
+            "status": "deferred",
+            "reason": probe_reason,
+            "pending": len(selected),
+            "refreshed": 0,
+            "items": [
+                {"submission_id": s.submission_id, "seed_domain": s.seed_domain, "pending_reason": reason}
+                for s, _, reason in selected
+            ],
+        }
+
+    rpm = max(1, int(getattr(settings, "netra_rpm_limit", 30) or 30))
+    delay_sec = max(60.0 / float(rpm), 2.1)
+    sleeper = sleep_fn or time.sleep
+
+    results: list[dict[str, Any]] = []
+    refreshed_count = 0
+    for idx, (s, c_path, pending_reason) in enumerate(selected):
+        if idx > 0 and delay_sec > 0:
+            sleeper(delay_sec)
+        out_dir = c_path.parent
+        existing_cat = None
+        existing_tickets: list[dict[str, str]] = []
+        existing_aduans: list[dict[str, str]] = []
+        if c_path.is_file():
+            try:
+                old_claims = json.loads(c_path.read_text(encoding="utf-8"))
+                existing_cat = old_claims.get("category_claim")
+            except Exception:
+                pass
+        ev = collect_seed_evidence(
+            s.seed_domain,
+            settings=settings,
+            db=db,
+            out_dir=out_dir,
+            take_screenshots=take_screenshots,
+            http_client=http_client,
+            category_claim=existing_cat if existing_cat in ("judol", "penipuan", "ilegal_lain", "tidak_yakin") else None,
+            abuse_tickets=existing_tickets,
+            aduan_refs=existing_aduans,
+        )
+        ai_used = list(ev.get("ai_used") or [])
+        if not ai_used:
+            results.append({
+                "submission_id": s.submission_id,
+                "seed_domain": s.seed_domain,
+                "status": "netra_still_unavailable",
+                "pending_reason": pending_reason,
+            })
+            continue
+
+        bundle = build_submission_bundle(
+            ev,
+            output_dir=out_dir,
+            team=getattr(settings, "team_name", "Tim Nol303"),
+            contact=getattr(settings, "team_contact", ""),
+            submission_id=s.submission_id,
+        )
+        cl = ev.get("cluster")
+        db.record_dossier_submission(
+            s.seed_domain,
+            submission_id=s.submission_id,
+            cluster_id=cl.cluster_id if cl else s.cluster_id,
+            provisional_score=int(bundle["capped_score"]),
+            claims_path=str(bundle["claims_path"]),
+            pdf_path=str(bundle["pdf_path"]),
+            status=s.status,
+        )
+        refreshed_count += 1
+        results.append({
+            "submission_id": s.submission_id,
+            "seed_domain": s.seed_domain,
+            "status": "refreshed",
+            "ai_used": ai_used,
+            "capped_score": int(bundle["capped_score"]),
+            "portal_ready": bool((bundle.get("preflight") or {}).get("ready")),
+        })
+
+    return {
+        "status": "refreshed" if refreshed_count > 0 else "deferred",
+        "reason": "ok" if refreshed_count > 0 else "netra_exhausted_during_run",
+        "pending": len(selected),
+        "refreshed": refreshed_count,
+        "items": results,
     }

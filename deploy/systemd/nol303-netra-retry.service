@@ -1,0 +1,10 @@
+[Unit]
+Description=Nol303 Netra capacity retry and draft dossier refresh
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/nol303
+Environment=PYTHONUNBUFFERED=1
+ExecStart=%h/nol303/.venv/bin/nol303 netra-retry --no-screenshot

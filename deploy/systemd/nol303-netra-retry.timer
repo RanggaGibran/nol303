@@ -1,0 +1,11 @@
+[Unit]
+Description=Periodic Netra retry timer (every 5 minutes)
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=5min
+Persistent=true
+Unit=nol303-netra-retry.service
+
+[Install]
+WantedBy=timers.target

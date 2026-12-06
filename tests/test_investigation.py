@@ -8,6 +8,7 @@ from nol303.investigation import (
     investigate_site,
     mask_pii,
     netra_attestation,
+    probe_netra_capacity,
     probe_internal_data,
 )
 
@@ -161,3 +162,20 @@ def test_analyze_with_netra_returns_empty_on_persistent_503():
         )
     assert calls["n"] == 2
     assert out == ""
+
+
+def test_probe_netra_capacity_reports_503_and_200():
+    assert probe_netra_capacity(Settings()) == (False, "unconfigured")
+
+    def handler_503(req: httpx.Request) -> httpx.Response:
+        return httpx.Response(503, json={"error": {"code": 503, "message": "queue timeout"}})
+
+    settings = Settings(ai_base_url="https://api.netraruntime.com/v1", ai_api_key="sk_test")
+    with httpx.Client(transport=httpx.MockTransport(handler_503)) as c:
+        assert probe_netra_capacity(settings, client=c) == (False, "http_503")
+
+    def handler_200(req: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"choices": [{"message": {"content": "OK"}}]})
+
+    with httpx.Client(transport=httpx.MockTransport(handler_200)) as c:
+        assert probe_netra_capacity(settings, client=c) == (True, "ok")

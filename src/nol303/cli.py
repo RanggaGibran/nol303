@@ -21,7 +21,7 @@ from nol303.discovery import (
 )
 import json
 
-from nol303.dossier import build_submission_bundle, validate_submission_bundle
+from nol303.dossier import build_submission_bundle, refresh_pending_dossiers_with_netra, validate_submission_bundle
 from nol303.evidence import collect_seed_evidence, harvest_domain_signals
 from nol303.normalizer import normalize_seed_domain, urls_to_canonical_keys
 from nol303.takedown import build_cached_evidence, build_takedown_kit, check_takedown_effect
@@ -164,6 +164,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_tchk = sub.add_parser("takedown-check", help="Cek status DNS/HTTP domain untuk verifikasi efek takedown")
     p_tchk.add_argument("seed_domain")
     p_tchk.add_argument("--json", action="store_true")
+
+    p_nretry = sub.add_parser("netra-retry", help="Probe Netra dan regenerate draft dossier yang belum memiliki ai_used")
+    p_nretry.add_argument("--limit", type=int, default=50)
+    p_nretry.add_argument("--submission-id", default=None)
+    p_nretry.add_argument("--all-drafts", action="store_true")
+    p_nretry.add_argument("--no-screenshot", action="store_true")
+    p_nretry.add_argument("--force", action="store_true")
+    p_nretry.add_argument("--json", action="store_true")
 
     return parser
 
@@ -480,6 +488,31 @@ def main(argv: list[str] | None = None) -> int:
                 f"http={res['http_status']} isp_blocked={res['isp_blocked']} "
                 f"claim={res['suggested_item_code'] or '-'}"
             )
+        return 0
+
+    if args.command == "netra-retry":
+        db.init_schema()
+        res = refresh_pending_dossiers_with_netra(
+            db,
+            settings,
+            limit=args.limit,
+            submission_id=args.submission_id,
+            all_drafts=args.all_drafts,
+            take_screenshots=not args.no_screenshot,
+            force=args.force,
+        )
+        if args.json:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        else:
+            print(
+                f"status={res['status']} reason={res['reason']} "
+                f"pending={res['pending']} refreshed={res['refreshed']}"
+            )
+            for item in res.get("items") or []:
+                print(
+                    f"  - {item.get('submission_id')} ({item.get('seed_domain')}): "
+                    f"{item.get('status') or item.get('pending_reason')}"
+                )
         return 0
 
     return 1

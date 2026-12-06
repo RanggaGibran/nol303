@@ -300,6 +300,40 @@ def netra_attestation(settings: Any, *, ran: bool = True) -> str | None:
     return _NETRA_ATTESTATION
 
 
+
+def probe_netra_capacity(settings: Any, client: httpx.Client | None = None) -> tuple[bool, str]:
+    """Check once whether Netra OpenAI-compatible endpoint currently has free capacity."""
+    base_url = getattr(settings, "ai_base_url", None)
+    api_key = getattr(settings, "ai_api_key", None)
+    if not (base_url and api_key):
+        return False, "unconfigured"
+    model = getattr(settings, "ai_model", "") or "deepseek/deepseek-v4.1-flash:uncensored"
+    endpoint = str(base_url).rstrip("/") + "/chat/completions"
+    headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
+    payload = {
+        "model": model,
+        "temperature": 0.0,
+        "max_tokens": 12,
+        "messages": [{"role": "user", "content": "Balas singkat: OK"}],
+    }
+    owns = client is None
+    http_client = client if client is not None else httpx.Client(timeout=float(getattr(settings, "http_timeout", 10.0)))
+    try:
+        resp = http_client.post(endpoint, json=payload, headers=headers, timeout=12.0)
+        if resp.status_code != 200:
+            return False, f"http_{resp.status_code}"
+        data = resp.json()
+        content = str(data["choices"][0]["message"]["content"] or "").strip()
+        if not content:
+            return False, "empty_response"
+        return True, "ok"
+    except (httpx.HTTPError, KeyError, IndexError, ValueError, TypeError) as exc:
+        return False, f"error:{type(exc).__name__}"
+    finally:
+        if owns:
+            http_client.close()
+
+
 def analyze_with_netra(
     *,
     seed_domain: str,
