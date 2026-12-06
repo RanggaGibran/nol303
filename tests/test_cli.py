@@ -182,8 +182,10 @@ def test_cli_clusters_and_dossier_generation(tmp_path: Path, capsys, monkeypatch
     assert main(["--db", str(db_path), "dossier", "seed1.xyz", "--out-dir", str(out_dir), "--no-screenshot"]) == 0
     dos_out = capsys.readouterr().out
     assert "SUB-" in dos_out
+    assert "portal_ready:" in dos_out
     assert (out_dir / "claims.json").is_file()
     assert (out_dir / "dossier.pdf").is_file()
+    assert main(["validate", str(out_dir / "claims.json"), str(out_dir / "dossier.pdf"), "--json"]) in (0, 2)
 
 
 def test_cli_takedown_commands(tmp_path: Path, monkeypatch, capsys):

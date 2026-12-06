@@ -12,7 +12,7 @@ from pydantic import BaseModel, Field
 from nol303.automation import run_auto_cycle
 from nol303.clustering import rebuild_clusters
 from nol303.config import Settings, load_settings
-from nol303.dossier import build_submission_bundle
+from nol303.dossier import build_submission_bundle, validate_submission_bundle
 from nol303.evidence import collect_seed_evidence, harvest_domain_signals
 from nol303.normalizer import InvalidURLError, normalize_seed_domain, urls_to_canonical_keys
 from nol303.storage import ClusterRecord, Database
@@ -422,13 +422,33 @@ _INDEX_HTML = """<!doctype html>
         });
         const items = (res.claims_data?.claims || []).map(c => `${c.item_code} (Hal.${c.evidence_page})`).join(", ");
         out.innerHTML = `<div><strong>${res.submission_id}</strong> untuk <span class="mono">${res.seed_domain}</span> siap! Estimasi skor: <strong>${res.capped_score} / 20</strong> (mentah ${res.raw_score}), ukuran PDF: ${(res.pdf_bytes / 1024).toFixed(1)} KB.<br>Klaim: ${items}</div>`;
+        const pf = res.preflight || {};
+        const pfBox = document.createElement("div");
+        pfBox.style.cssText = "margin-top: 8px; padding: 8px 10px; border-radius: 6px; font-size: 12px; border: 1px solid " + (pf.ready ? "rgba(22,163,74,0.5)" : "rgba(220,38,38,0.5)") + ";";
+        const pfState = pf.ready ? "LOLOS CEK PORTAL" : "PERLU PERBAIKAN";
+        pfBox.textContent = `${pfState} | claims.json ${pf.claims_bytes || 0}/65536 B | PDF ${pf.pdf_pages || 0} hal (${((pf.pdf_bytes || 0) / 1024).toFixed(1)} KB)`;
+        for (const err of (pf.errors || [])) {
+          const line = document.createElement("div");
+          line.style.color = "#ef4444";
+          line.textContent = `Error: ${err}`;
+          pfBox.appendChild(line);
+        }
+        for (const warn of (pf.warnings || [])) {
+          const line = document.createElement("div");
+          line.className = "muted";
+          line.textContent = `Catatan: ${warn}`;
+          pfBox.appendChild(line);
+        }
+        out.appendChild(pfBox);
         const links = document.createElement("div");
         links.className = "row";
         links.style.marginTop = "8px";
         const dJ = document.createElement("a"); dJ.className = "btn"; dJ.href = res.claims_url; dJ.download = "claims.json"; dJ.textContent = "Download claims.json";
+        const cJ = document.createElement("button"); cJ.type = "button"; cJ.className = "secondary"; cJ.textContent = "Salin claims.json (Tempel isi)";
+        cJ.onclick = () => copyTakedownText(JSON.stringify(res.claims_data || {}, null, 2), cJ);
         const dP = document.createElement("a"); dP.className = "btn"; dP.href = res.pdf_url; dP.download = "dossier.pdf"; dP.textContent = "Download dossier.pdf";
         const mB = document.createElement("button"); mB.className = "secondary"; mB.textContent = "Tandai Sudah Disubmit (Mulai 5m)"; mB.onclick = () => markDossierSubmitted(res.submission_id);
-        links.appendChild(dJ); links.appendChild(dP); links.appendChild(mB);
+        links.appendChild(dJ); links.appendChild(cJ); links.appendChild(dP); links.appendChild(mB);
         out.appendChild(links);
         await loadClustersAndSubmissions();
       } catch (e) {
@@ -1071,7 +1091,16 @@ def create_app(
             "claims_data": res["claims_data"],
             "claims_url": f"/api/dossier/{res['submission_id']}/claims.json",
             "pdf_url": f"/api/dossier/{res['submission_id']}/dossier.pdf",
+            "preflight": res.get("preflight")
+            or validate_submission_bundle(Path(res["claims_path"]), Path(res["pdf_path"])),
         }
+
+    @app.get("/api/dossier/{submission_id}/preflight")
+    def preflight_submission(submission_id: str) -> dict[str, object]:
+        sub = _find_submission(submission_id)
+        if sub is None or not sub.claims_path or not sub.pdf_path:
+            raise HTTPException(status_code=404, detail="Submission tidak ditemukan")
+        return validate_submission_bundle(Path(sub.claims_path), Path(sub.pdf_path))
 
     @app.get("/api/dossier/{submission_id}/claims.json")
     def download_claims(submission_id: str) -> FileResponse:

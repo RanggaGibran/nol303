@@ -21,7 +21,7 @@ from nol303.discovery import (
 )
 import json
 
-from nol303.dossier import build_submission_bundle
+from nol303.dossier import build_submission_bundle, validate_submission_bundle
 from nol303.evidence import collect_seed_evidence, harvest_domain_signals
 from nol303.normalizer import normalize_seed_domain, urls_to_canonical_keys
 from nol303.takedown import build_cached_evidence, build_takedown_kit, check_takedown_effect
@@ -139,6 +139,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_dos.add_argument("--aduan-ref", action="append", default=[])
     p_dos.add_argument("--no-screenshot", action="store_true")
     p_dos.add_argument("--submit", action="store_true")
+
+    p_val = sub.add_parser("validate", help="Cek bundle claims.json + dossier.pdf terhadap aturan portal upload")
+    p_val.add_argument("claims_json", type=Path)
+    p_val.add_argument("dossier_pdf", type=Path)
+    p_val.add_argument("--json", action="store_true")
 
     p_tkit = sub.add_parser("takedown-kit", help="Buat draft laporan legal (registrar/Cloudflare/Komdigi/CekRekening)")
     p_tkit.add_argument("seed_domain")
@@ -388,7 +393,24 @@ def main(argv: list[str] | None = None) -> int:
         print(f"score: raw={res['raw_score']} capped={res['capped_score']}")
         print(f"claims_json: {res['claims_path']}")
         print(f"dossier_pdf: {res['pdf_path']} ({res['pdf_bytes']} bytes)")
+        pf = res.get("preflight") or validate_submission_bundle(Path(res["claims_path"]), Path(res["pdf_path"]))
+        print(f"portal_ready: {pf['ready']} (claims={pf['claims_bytes']}/65536 B, pages={pf['pdf_pages']})")
+        for err in pf.get("errors") or []:
+            print(f"  ERROR: {err}")
+        for warn in pf.get("warnings") or []:
+            print(f"  WARN: {warn}")
         return 0
+
+    if args.command == "validate":
+        pf = validate_submission_bundle(args.claims_json, args.dossier_pdf)
+        if args.json:
+            print(json.dumps(pf, ensure_ascii=False, indent=2))
+        else:
+            print(f"ready={pf['ready']} claims_bytes={pf['claims_bytes']}/65536 pdf_bytes={pf['pdf_bytes']} pages={pf['pdf_pages']}")
+            for chk in pf["checks"]:
+                mark = "OK" if chk["ok"] else "FAIL"
+                print(f"  [{mark}] {chk['name']}: {chk['detail']}")
+        return 0 if pf["ready"] else 2
 
     if args.command == "takedown-kit":
         db.init_schema()

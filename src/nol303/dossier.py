@@ -1,14 +1,27 @@
 from __future__ import annotations
 
 import json
+import re
 import uuid
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
 from fpdf import FPDF
 
+from nol303.investigation import mask_pii, redact_secrets_and_pii
 from nol303.storage import ClusterRecord
+
+_MAX_CLAIMS_BYTES = 64 * 1024
+_MAX_PDF_BYTES = 25 * 1024 * 1024
+_VALID_CATEGORIES = ("judol", "penipuan", "ilegal_lain", "tidak_yakin")
+_RAW_NIK_RE = re.compile(
+    r"(?<![A-Za-z0-9\-])(?:1[1-9]|21|3[1-6]|5[1-3]|6[1-5]|7[1-6]|8[1-2]|9[1-4])\d{14}(?![A-Za-z0-9\-])"
+)
+_RAW_CREDENTIAL_RE = re.compile(
+    r"(?im)^[A-Z0-9_]*(?:PASS(?:WORD)?|SECRET|TOKEN|API_KEY|APP_KEY|PRIVATE_KEY)[A-Z0-9_]*\s*=\s*(?!\[REDACTED\])\S+"
+)
 
 _DECOY_REDIRECT_MARKERS = (
     "wikipedia.org",
@@ -505,7 +518,13 @@ def _render_evidence_sections(pdf: _DossierPDF, evidence: dict[str, Any]) -> dic
         ):
             values = identity.get(key) or []
             if values:
-                rows.append((label, ", ".join(str(v) for v in values[:4])))
+                if key in ("email", "phone"):
+                    cleaned = [mask_pii(str(v)) for v in values[:4]]
+                elif key == "address":
+                    cleaned = ["[REDACTED - alamat diredaksi]"]
+                else:
+                    cleaned = [str(v) for v in values[:4]]
+                rows.append((label, ", ".join(cleaned)))
         if legal.get("licences"):
             rows.append(("Klaim lisensi", ", ".join(str(v) for v in legal["licences"])))
         pdf.kv_table(rows)
@@ -559,7 +578,7 @@ def _render_evidence_sections(pdf: _DossierPDF, evidence: dict[str, Any]) -> dic
         sec += 1
         for name, info in exposed_deep:
             pdf.kv_table([(f"Target {name}", str(info.get("url", ""))), ("HTTP Status", str(info.get("status")))])
-            pdf.body_para(str(info.get("excerpt", ""))[:400], mono=True, size=8)
+            pdf.body_para(redact_secrets_and_pii(str(info.get("excerpt", "")))[:400], mono=True, size=8)
 
     # Actions / Abuse / Indonesian ISP Block (optional)
     tickets = evidence.get("abuse_tickets") or []
@@ -629,8 +648,23 @@ def _render_complete_pdf(
             ("Kategori", str(claims_data["category_claim"])),
             ("Waktu Temuan", str(claims_data["found_at"])),
             ("Klaster", cluster_lbl),
+            ("Klasifikasi Data", "Publik (data pribadi korban/pengguna & kredensial diredaksi)"),
         ]
     )
+    kw_preview = ", ".join((evidence.get("keywords") or [])[:5])
+    pay = evidence.get("payments") or {}
+    has_pay = any(pay.get(k) for k in ("banks", "ewallets", "qris_nmids", "va_prefixes"))
+    summary_parts = [
+        f"Situs {seed} (HTTP {evidence.get('http_status', 0)}) diklasifikasikan sebagai {claims_data['category_claim']}.",
+    ]
+    if kw_preview:
+        summary_parts.append(f"Terdeteksi elemen: {kw_preview}.")
+    if isinstance(cluster, ClusterRecord) and cluster.member_count >= 2:
+        summary_parts.append(f"Tergabung dalam klaster {cluster.cluster_id} ({cluster.member_count} domain).")
+    if has_pay:
+        summary_parts.append("Instrumen pembayaran publik terekam pada halaman deposit.")
+    pdf.ln(1)
+    pdf.body_para(" ".join(summary_parts))
     pdf.ln(2)
     pdf.section_heading("Ringkasan Klaim Item")
     for c in claims_data["claims"]:
@@ -709,6 +743,7 @@ def build_submission_bundle(
     pdf_path = out_dir / "dossier.pdf"
     pdf.output(str(pdf_path))
     pdf_bytes = pdf_path.stat().st_size
+    preflight = validate_submission_bundle(claims_path, pdf_path)
 
     return {
         "submission_id": sub_id,
@@ -719,4 +754,130 @@ def build_submission_bundle(
         "raw_score": raw_total,
         "capped_score": capped_total,
         "pdf_bytes": pdf_bytes,
+        "preflight": preflight,
+    }
+
+
+def validate_submission_bundle(
+    claims_path: Path,
+    pdf_path: Path,
+    *,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Verify a claims.json + dossier.pdf bundle satisfies every portal upload and Handbook rule."""
+    c_path = Path(claims_path)
+    p_path = Path(pdf_path)
+    errors: list[str] = []
+    warnings: list[str] = []
+    checks: list[dict[str, Any]] = []
+
+    def record(name: str, ok: bool, detail: str, *, warn_only: bool = False) -> None:
+        checks.append({"name": name, "ok": ok, "detail": detail})
+        if not ok:
+            if warn_only:
+                warnings.append(detail)
+            else:
+                errors.append(detail)
+
+    claims_bytes = c_path.stat().st_size if c_path.is_file() else 0
+    pdf_bytes = p_path.stat().st_size if p_path.is_file() else 0
+    record("claims_exists", c_path.is_file(), f"claims.json ada ({claims_bytes} bytes)")
+    record("claims_size_64kb", 0 < claims_bytes <= _MAX_CLAIMS_BYTES, f"claims.json {claims_bytes}/{_MAX_CLAIMS_BYTES} bytes (maks 64 KB)")
+    record("pdf_exists", p_path.is_file(), f"dossier.pdf ada ({pdf_bytes} bytes)")
+    record("pdf_size_25mb", 0 < pdf_bytes <= _MAX_PDF_BYTES, f"dossier.pdf {pdf_bytes}/{_MAX_PDF_BYTES} bytes (maks 25 MB)")
+
+    claims_data: dict[str, Any] = {}
+    if c_path.is_file():
+        try:
+            raw_obj = json.loads(c_path.read_text(encoding="utf-8"))
+            if isinstance(raw_obj, dict):
+                claims_data = raw_obj
+                record("claims_json_valid", True, "JSON valid")
+            else:
+                record("claims_json_valid", False, "claims.json harus berupa JSON object")
+        except (OSError, ValueError) as exc:
+            record("claims_json_valid", False, f"claims.json gagal diparse: {exc}")
+
+    seed = str(claims_data.get("seed_domain") or "")
+    seed_ok = bool(seed) and seed == seed.lower() and not seed.startswith("www.") and "://" not in seed and "/" not in seed and ":" not in seed
+    record("seed_domain_normalized", seed_ok, f"seed_domain normal: {seed or '-'}")
+
+    cat = str(claims_data.get("category_claim") or "")
+    record("category_valid", cat in _VALID_CATEGORIES, f"category_claim valid: {cat or '-'}")
+
+    found_raw = str(claims_data.get("found_at") or "")
+    found_ok = False
+    found_msg = "found_at kosong atau bukan ISO-8601"
+    if found_raw:
+        try:
+            dt = datetime.fromisoformat(found_raw)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone(timedelta(hours=7)))
+            ref_now = now or datetime.now(timezone(timedelta(hours=7)))
+            age_hours = (ref_now - dt).total_seconds() / 3600.0
+            if -0.5 <= age_hours <= 24.0:
+                found_ok = True
+                found_msg = f"found_at fresh ({age_hours:.1f} jam lalu)"
+            else:
+                found_msg = f"found_at di luar jendela <= 24 jam ({age_hours:.1f} jam)"
+        except ValueError as exc:
+            found_msg = f"found_at invalid: {exc}"
+    record("found_at_fresh_24h", found_ok, found_msg)
+
+    claim_list = claims_data.get("claims") if isinstance(claims_data.get("claims"), list) else []
+    valid_codes = bool(claim_list) and all(
+        isinstance(c, dict) and str(c.get("item_code")) in OFFICIAL_ITEM_POINTS for c in claim_list
+    )
+    record("claims_codes_valid", valid_codes, f"{len(claim_list)} item_code resmi terdaftar")
+    has_auto = any(OFFICIAL_ITEM_CLASS.get(str(c.get("item_code"))) == "AUTO" for c in claim_list if isinstance(c, dict))
+    record("has_auto_item", has_auto, "Minimal satu item AUTO tersedia")
+
+    has_five = any(OFFICIAL_ITEM_POINTS.get(str(c.get("item_code")), 0) == 5 for c in claim_list if isinstance(c, dict))
+    has_p1_4 = any(1 <= OFFICIAL_ITEM_POINTS.get(str(c.get("item_code")), 0) <= 4 for c in claim_list if isinstance(c, dict))
+    record("five_point_rule", (not has_five) or has_p1_4, "Aturan poin 5 (didampingi item 1..4) terpenuhi")
+
+    ai_used = claims_data.get("ai_used") if isinstance(claims_data.get("ai_used"), list) else []
+    record("ai_used_present", len(ai_used) > 0, "ai_used tercatat (wajib sebelum submit final)", warn_only=True)
+
+    pdf_pages = 0
+    if p_path.is_file():
+        try:
+            from pypdf import PdfReader
+
+            reader = PdfReader(str(p_path))
+            pdf_pages = len(reader.pages)
+            page_texts = [(page.extract_text() or "") for page in reader.pages]
+            total_chars = sum(len(t.strip()) for t in page_texts)
+            record("pdf_text_layer", pdf_pages > 0 and total_chars > 80, f"PDF text layer terbaca ({pdf_pages} halaman, {total_chars} karakter)")
+
+            bad_pages: list[str] = []
+            for c in claim_list:
+                if not isinstance(c, dict):
+                    continue
+                pg = c.get("evidence_page")
+                if not isinstance(pg, int) or not (1 <= pg <= pdf_pages) or len(page_texts[pg - 1].strip()) < 20:
+                    bad_pages.append(f"{c.get('item_code')}->Hal.{pg}")
+            record("evidence_pages_synced", not bad_pages, "Semua evidence_page sinkron dengan halaman PDF" if not bad_pages else f"Halaman tidak valid: {', '.join(bad_pages)}")
+
+            full_pdf_text = "\n".join(page_texts)
+            raw_niks = _RAW_NIK_RE.findall(full_pdf_text)
+            raw_creds = _RAW_CREDENTIAL_RE.findall(full_pdf_text)
+            record(
+                "redaction_clean",
+                not raw_niks and not raw_creds,
+                "Tidak ada NIK 16-digit atau kredensial mentah di PDF"
+                if (not raw_niks and not raw_creds)
+                else f"Terdeteksi potensi NIK/kredensial belum diredaksi (nik={len(raw_niks)}, cred={len(raw_creds)})",
+            )
+        except Exception as exc:
+            record("pdf_text_layer", False, f"Gagal membaca PDF: {exc}")
+
+    return {
+        "ready": len(errors) == 0,
+        "errors": errors,
+        "warnings": warnings,
+        "checks": checks,
+        "claims_bytes": claims_bytes,
+        "pdf_bytes": pdf_bytes,
+        "pdf_pages": pdf_pages,
     }

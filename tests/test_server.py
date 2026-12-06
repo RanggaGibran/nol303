@@ -179,6 +179,10 @@ def test_server_clusters_and_dossier_endpoints(tmp_path: Path):
     pdf_dl = client.get(f"/api/dossier/{sub_id}/dossier.pdf")
     assert pdf_dl.status_code == 200
     assert pdf_dl.content.startswith(b"%PDF")
+    assert "preflight" in payload
+    pf_resp = client.get(f"/api/dossier/{sub_id}/preflight")
+    assert pf_resp.status_code == 200
+    assert pf_resp.json()["pdf_pages"] >= 4
 
     mark_sub = client.post(f"/api/dossier/{sub_id}/submitted")
     assert mark_sub.status_code == 200

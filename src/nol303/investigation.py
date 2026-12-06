@@ -92,7 +92,10 @@ IDENTITY_REGISTRY_URLS: dict[str, str] = {
 }
 
 _PII_MASKS: tuple[tuple[re.Pattern[str], str], ...] = (
-    (re.compile(r"\b(\d{16})\b"), lambda m: f"{m.group(1)[:4]}********{m.group(1)[-4:]}"),
+    (
+        re.compile(r"(?<![A-Za-z0-9\-])((?:1[1-9]|21|3[1-6]|5[1-3]|6[1-5]|7[1-6]|8[1-2]|9[1-4])\d{14})(?![A-Za-z0-9\-])"),
+        lambda m: f"{m.group(1)[:4]}********{m.group(1)[-4:]}",
+    ),
     (re.compile(r"\b((?:\+62|62|0)8[1-9])[0-9]{6,9}([0-9])\b"), lambda m: f"{m.group(1)}******{m.group(2)}"),
     (re.compile(r"\b([A-Za-z0-9._%+\-]{1,2})[A-Za-z0-9._%+\-]*@([A-Za-z0-9.\-]+\.[A-Za-z]{2,})\b"), lambda m: f"{m.group(1)}***@{m.group(2)}"),
 )
@@ -104,6 +107,19 @@ def mask_pii(text: str) -> str:
     for pattern, repl in _PII_MASKS:
         out = pattern.sub(repl, out)
     return out
+
+
+_SECRET_ENV_RE = re.compile(
+    r"(?im)^([A-Z0-9_]*(?:PASS(?:WORD)?|SECRET|TOKEN|API_KEY|APP_KEY|PRIVATE_KEY|AUTH|SALT|CREDENTIAL)[A-Z0-9_]*\s*=\s*)([^\r\n]+)"
+)
+_URL_CRED_RE = re.compile(r"(https?://[^:/@\s]+:)([^/@\s]+)(@)")
+
+
+def redact_secrets_and_pii(text: str) -> str:
+    """Redact credentials/secrets and personal PII (NIK, personal phone, email) for public dossier compliance."""
+    out = _SECRET_ENV_RE.sub(r"\1[REDACTED]", text)
+    out = _URL_CRED_RE.sub(r"\1[REDACTED]\3", out)
+    return mask_pii(out)
 
 
 def deep_extra_checks() -> dict[str, tuple[tuple[str, ...], Callable[[str], bool]]]:

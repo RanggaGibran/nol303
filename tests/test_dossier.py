@@ -234,3 +234,73 @@ def test_build_submission_bundle_skips_single_mirror_page_and_maps_internal_data
     full = "\n".join((p.extract_text() or "") for p in reader.pages)
     assert "Link Alternatif & Mirror Teridentifikasi" not in full
     assert "fleursplace.com" not in full
+
+
+def test_validate_submission_bundle_enforces_portal_rules_and_redacts_secrets(tmp_path: Path):
+    from datetime import datetime, timedelta, timezone
+    from nol303.dossier import validate_submission_bundle
+
+    now = datetime.now(timezone(timedelta(hours=7)))
+    ev = {
+        "seed_domain": "portal-test.xyz",
+        "category_claim": "judol",
+        "found_at": now.isoformat(timespec="seconds"),
+        "http_status": 200,
+        "response_headers": {"server": "nginx"},
+        "a_records": ["1.2.3.4"],
+        "keywords": ["slot", "gacor"],
+        "payments": {
+            "banks": [{"bank": "BCA", "account": "7390118842", "owner": "PT Sinar"}],
+            "ewallets": [{"provider": "DANA", "number": "081288991122", "owner": "SLOT"}],
+            "qris_nmids": ["ID2024339812001"],
+            "va_prefixes": [],
+        },
+        "deep_public": {
+            "env": {
+                "exposed": True,
+                "url": "https://portal-test.xyz/.env",
+                "status": 200,
+                "excerpt": "APP_ENV=production\nDB_DATABASE=slot_prod\nDB_PASSWORD=SuperSecret123\nNIK=3201234567890001\n",
+            }
+        },
+        "investigation": {
+            "identity": {
+                "host": "portal-test.xyz",
+                "company": ["PT Sinar Test"],
+                "email": ["owner@portal-test.xyz"],
+                "phone": ["081299998888"],
+                "address": ["Jl. Sudirman No. 1 Jakarta"],
+            },
+            "legal_inconsistency": {"inconsistent": False, "reasons": [], "licences": []},
+            "internal_data": {},
+            "readable_records": [],
+        },
+        "tools_used": ["nol303-probe"],
+        "ai_used": ["deepseek/deepseek-v4.1-flash:uncensored via api.netra.sh"],
+    }
+    res = build_submission_bundle(ev, output_dir=tmp_path / "portal_ok", submission_id="SUB-PORTAL")
+    pf = res["preflight"]
+    assert pf["ready"] is True, pf["errors"]
+    assert pf["warnings"] == []
+    assert 0 < pf["claims_bytes"] <= 64 * 1024
+    assert 0 < pf["pdf_bytes"] <= 25 * 1024 * 1024
+
+    reader = PdfReader(str(res["pdf_path"]))
+    full = "\n".join((p.extract_text() or "") for p in reader.pages)
+    # Deposit payment owner & account MUST stay visible per portal rules, while secrets/NIK/address are redacted.
+    assert "7390118842" in full
+    assert "PT Sinar" in full
+    assert "SuperSecret123" not in full
+    assert "3201234567890001" not in full
+    assert "Jl. Sudirman" not in full
+    assert "owner@portal-test.xyz" not in full
+    assert "081299998888" not in full
+
+    # Negative test: stale found_at (>24h) fails preflight.
+    stale_claims = json.loads(Path(res["claims_path"]).read_text(encoding="utf-8"))
+    stale_claims["found_at"] = (now - timedelta(hours=30)).isoformat(timespec="seconds")
+    stale_path = tmp_path / "stale_claims.json"
+    stale_path.write_text(json.dumps(stale_claims), encoding="utf-8")
+    pf_stale = validate_submission_bundle(stale_path, Path(res["pdf_path"]), now=now)
+    assert pf_stale["ready"] is False
+    assert any("24 jam" in e for e in pf_stale["errors"])

@@ -109,3 +109,20 @@ Item yang otomatis diklaim bila terbukti: `DEEP_DATA`, `DEEP_PMA`, `DEEP_SOURCE`
 Etika dan aturan yang dijaga: sepenuhnya read-only, dan PII (NIK 16 digit, nomor HP, email) **disamarkan**
 di kutipan agar sesuai larangan handbook soal data pribadi sensitif. Panitia tetap bisa memverifikasi
 bentuknya, tapi privasi pemain terjaga.
+
+## 8. Validasi pra-upload portal (`claims.json` + `dossier.pdf`)
+
+Sesuai ketentuan portal submit:
+
+- `claims.json` maks 64 KB (`seed_domain`, `category_claim`, `found_at`, `claims`). Bisa upload file atau
+  salin lewat tombol **Salin claims.json (Tempel isi)** di dashboard.
+- `dossier.pdf` maks 25 MB, wajib punya text layer (bukan hasil scan), dan `evidence_page` cocok
+  dengan halaman PDF.
+- Nama pemilik & nomor rekening, e-wallet, atau NMID yang terpampang di halaman deposit boleh tampil.
+  Data pribadi korban/pengguna (NIK, nomor HP pribadi, alamat, email) dan kredensial wajib diredaksi.
+
+Cek bundle sebelum upload:
+
+```bash
+.venv/bin/nol303 validate output/dossiers/<SUB_ID>/claims.json output/dossiers/<SUB_ID>/dossier.pdf
+```
