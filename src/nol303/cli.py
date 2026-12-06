@@ -137,6 +137,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_dos.add_argument("--contact", default=None)
     p_dos.add_argument("--abuse-ticket", action="append", default=[])
     p_dos.add_argument("--aduan-ref", action="append", default=[])
+    p_dos.add_argument("--ai-used", action="append", default=[], help="Catat model AI yang benar-benar digunakan")
     p_dos.add_argument("--no-screenshot", action="store_true")
     p_dos.add_argument("--submit", action="store_true")
 
@@ -362,6 +363,7 @@ def main(argv: list[str] | None = None) -> int:
         out_dir = args.out_dir or (Path("output") / "dossiers" / seed)
         tickets = [{"target": "Abuse Desk", "ref_id": t} for t in args.abuse_ticket if t.strip()]
         aduans = [{"target": "Komdigi", "ref_id": a} for a in args.aduan_ref if a.strip()]
+        ai_used = [a.strip() for a in args.ai_used if a and a.strip()]
         evidence = collect_seed_evidence(
             seed,
             settings=settings,
@@ -371,6 +373,7 @@ def main(argv: list[str] | None = None) -> int:
             category_claim=args.category,
             abuse_tickets=tickets,
             aduan_refs=aduans,
+            ai_used=ai_used or None,
         )
         res = build_submission_bundle(
             evidence,

@@ -304,3 +304,30 @@ def test_validate_submission_bundle_enforces_portal_rules_and_redacts_secrets(tm
     pf_stale = validate_submission_bundle(stale_path, Path(res["pdf_path"]), now=now)
     assert pf_stale["ready"] is False
     assert any("24 jam" in e for e in pf_stale["errors"])
+
+
+def test_dossier_renders_netra_ai_analysis_and_honest_integrity_note(tmp_path: Path):
+    from datetime import datetime, timedelta, timezone
+    now = datetime.now(timezone(timedelta(hours=7)))
+    ev = {
+        "seed_domain": "netra-check.xyz",
+        "category_claim": "judol",
+        "found_at": now.isoformat(timespec="seconds"),
+        "http_status": 200,
+        "response_headers": {"server": "cloudflare"},
+        "a_records": ["1.2.3.4"],
+        "keywords": ["slot", "gacor"],
+        "payments": {},
+        "deep_public": {},
+        "tools_used": ["nol303-probe"],
+        "ai_used": ["deepseek/deepseek-v4.1-flash:uncensored via api.netraruntime.com"],
+        "ai_analysis": "Teridentifikasi situs judi slot daring dengan pola mirror klaster.",
+    }
+    res = build_submission_bundle(ev, output_dir=tmp_path / "netra_ok", submission_id="SUB-NETRA")
+    reader = PdfReader(str(res["pdf_path"]))
+    full = "\n".join((p.extract_text() or "") for p in reader.pages)
+    assert "Ringkasan Analis AI (Netra): Teridentifikasi situs judi slot daring" in full
+    normalized = " ".join(full.split())
+    assert "perenderan DOM browser read-only tanpa modifikasi isi" in normalized
+    claims = json.loads(Path(res["claims_path"]).read_text(encoding="utf-8"))
+    assert claims["ai_used"] == ["deepseek/deepseek-v4.1-flash:uncensored via api.netraruntime.com"]

@@ -21,7 +21,13 @@ from bs4 import BeautifulSoup
 from PIL import Image, ImageDraw, ImageFont
 
 from nol303.config import Settings
-from nol303.investigation import deep_extra_checks, detect_network_owner, investigate_site, netra_attestation
+from nol303.investigation import (
+    analyze_with_netra,
+    deep_extra_checks,
+    detect_network_owner,
+    investigate_site,
+    netra_attestation,
+)
 from nol303.normalizer import InvalidURLError, extract_root_domain, normalize_seed_domain, normalize_url
 from nol303.storage import ClusterRecord, Database
 from nol303.verifier import PUBLIC_SHORTENERS, ProbeTelemetry, _JUDOL_CORE, is_non_page_asset_url, run_probe_binary
@@ -902,6 +908,7 @@ def collect_seed_evidence(
     category_claim: str | None = None,
     abuse_tickets: list[dict[str, str]] | None = None,
     aduan_refs: list[dict[str, str]] | None = None,
+    ai_used: list[str] | None = None,
 ) -> dict[str, object]:
     """Collect fresh (<24h), passive, reproducible OSINT evidence for a Hackathon 303 seed domain."""
     seed_host = normalize_seed_domain(seed_domain_or_url)
@@ -1074,6 +1081,22 @@ def collect_seed_evidence(
         cat_map = {"judol": "judol", "pinjol": "ilegal_lain", "scam": "penipuan"}
         norm_cat = category_claim if category_claim in ("judol", "penipuan", "ilegal_lain", "tidak_yakin") else cat_map.get(inferred_cat, "judol")
 
+        ai_summary = analyze_with_netra(
+            seed_domain=seed_host,
+            title=str(intel["title"] or ""),
+            keywords=list(intel["keywords"]),
+            quotes=list(intel["quotes"]),
+            payments=dict(intel["payments"]),
+            legal_inconsistency=dict(investigation.get("legal_inconsistency") or {}),
+            cluster_size=cluster.member_count if isinstance(cluster, ClusterRecord) else 1,
+            settings=settings,
+            client=client,
+        )
+        recorded_ai = list(ai_used or [])
+        attestation = netra_attestation(settings, ran=bool(ai_summary))
+        if attestation and attestation not in recorded_ai:
+            recorded_ai.append(attestation)
+
         return {
             "seed_domain": seed_host,
             "root_domain": root,
@@ -1112,7 +1135,8 @@ def collect_seed_evidence(
             "screenshots": screenshots,
             "cluster": cluster,
             "tools_used": _used_tools_list(tel is not None, urlscan_link, sans, screenshots),
-            "ai_used": [attestation] if (attestation := netra_attestation(settings)) else [],
+            "ai_used": recorded_ai,
+            "ai_analysis": ai_summary,
             "abuse_tickets": merged_tickets,
             "aduan_refs": merged_aduans,
             "effect_status": effect_status,

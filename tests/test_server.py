@@ -153,7 +153,7 @@ def test_server_clusters_and_dossier_endpoints(tmp_path: Path):
             "screenshots": {},
             "cluster": cl,
             "tools_used": ["nol303-probe"],
-            "ai_used": [],
+            "ai_used": list(kwargs.get("ai_used") or []),
         }
         return build_submission_bundle(ev, output_dir=out_dir, submission_id=kwargs.get("submission_id"))
 
@@ -168,14 +168,16 @@ def test_server_clusters_and_dossier_endpoints(tmp_path: Path):
     assert cls_resp.json()["clusters"][0]["cluster_id"] == "CL-0001"
     assert cls_resp.json()["quota"]["full_point_remaining"] == 60
 
-    gen = client.post("/api/dossier/generate", json={"seed_domain": "alpha.xyz", "take_screenshots": False})
+    gen = client.post("/api/dossier/generate", json={"seed_domain": "alpha.xyz", "take_screenshots": False, "ai_used": ["deepseek/deepseek-v4.1-flash:uncensored via api.netraruntime.com"]})
     assert gen.status_code == 200
     payload = gen.json()
     sub_id = payload["submission_id"]
     assert payload["seed_domain"] == "alpha.xyz"
     assert payload["capped_score"] >= 8
 
-    assert client.get(f"/api/dossier/{sub_id}/claims.json").status_code == 200
+    claims_resp = client.get(f"/api/dossier/{sub_id}/claims.json")
+    assert claims_resp.status_code == 200
+    assert claims_resp.json()["ai_used"] == ["deepseek/deepseek-v4.1-flash:uncensored via api.netraruntime.com"]
     pdf_dl = client.get(f"/api/dossier/{sub_id}/dossier.pdf")
     assert pdf_dl.status_code == 200
     assert pdf_dl.content.startswith(b"%PDF")

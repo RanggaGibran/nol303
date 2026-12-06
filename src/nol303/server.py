@@ -49,6 +49,7 @@ class GenerateDossierRequest(BaseModel):
     aduan_ref: str | None = None
     team: str | None = None
     contact: str | None = None
+    ai_used: list[str] | None = None
 
 
 class TakedownKitRequest(BaseModel):
@@ -1040,6 +1041,7 @@ def create_app(
         out_dir = dossier_root / sub_id
         tickets = [{"target": "Abuse Desk", "ref_id": req.abuse_ticket.strip()}] if req.abuse_ticket else []
         aduans = [{"target": "Komdigi", "ref_id": req.aduan_ref.strip()}] if req.aduan_ref else []
+        ai_used = [a.strip() for a in (req.ai_used or []) if isinstance(a, str) and a.strip()] or None
 
         if dossier_builder is not None:
             res = dossier_builder(
@@ -1051,6 +1053,7 @@ def create_app(
                 take_screenshots=req.take_screenshots,
                 abuse_tickets=tickets,
                 aduan_refs=aduans,
+                ai_used=ai_used,
                 submission_id=sub_id,
             )
         else:
@@ -1063,6 +1066,7 @@ def create_app(
                 category_claim=req.category_claim,
                 abuse_tickets=tickets,
                 aduan_refs=aduans,
+                ai_used=ai_used,
             )
             res = build_submission_bundle(
                 ev,

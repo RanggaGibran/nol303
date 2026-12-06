@@ -2,6 +2,7 @@ import httpx
 
 from nol303.config import Settings
 from nol303.investigation import (
+    analyze_with_netra,
     detect_legal_inconsistency,
     extract_identity,
     investigate_site,
@@ -98,3 +99,65 @@ def test_investigate_site_combines_identity_data_and_pii_safe_notes():
     assert res["legal_inconsistency"]["inconsistent"] is True
     assert "laravel" in res["readable_records"]
     assert "3201234567890001" not in res["internal_data"]["laravel"]["excerpt"]
+
+
+def test_analyze_with_netra_retries_503_then_succeeds():
+    calls = {"n": 0}
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        calls["n"] += 1
+        assert req.url.path == "/v1/chat/completions"
+        if calls["n"] == 1:
+            return httpx.Response(503, json={"error": {"code": 503, "message": "queue timeout"}})
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"content": "Situs judol slot dengan QRIS aktif dan hosting Cloudflare."}}]},
+        )
+
+    settings = Settings(
+        ai_base_url="https://api.netraruntime.com/v1",
+        ai_api_key="sk_test_123",
+        ai_model="deepseek/deepseek-v4.1-flash:uncensored",
+    )
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        out = analyze_with_netra(
+            seed_domain="slot123.xyz",
+            title="SLOT123",
+            keywords=["slot", "gacor"],
+            quotes=["Bonus 100%"],
+            payments={"banks": [{"bank": "BCA"}], "ewallets": [], "qris_nmids": ["ID123"], "va_prefixes": []},
+            legal_inconsistency={"reasons": ["PAGCOR"]},
+            cluster_size=3,
+            settings=settings,
+            client=client,
+            max_retries=2,
+            retry_delay=0.0,
+        )
+    assert calls["n"] == 2
+    assert "QRIS" in out
+
+
+def test_analyze_with_netra_returns_empty_on_persistent_503():
+    calls = {"n": 0}
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        calls["n"] += 1
+        return httpx.Response(503, json={"error": {"code": 503, "message": "no capacity"}})
+
+    settings = Settings(ai_base_url="https://api.netraruntime.com/v1", ai_api_key="sk_test_123")
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        out = analyze_with_netra(
+            seed_domain="slot123.xyz",
+            title="SLOT123",
+            keywords=[],
+            quotes=[],
+            payments={},
+            legal_inconsistency={},
+            cluster_size=1,
+            settings=settings,
+            client=client,
+            max_retries=1,
+            retry_delay=0.0,
+        )
+    assert calls["n"] == 2
+    assert out == ""

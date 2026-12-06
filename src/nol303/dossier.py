@@ -608,8 +608,11 @@ def _render_evidence_sections(pdf: _DossierPDF, evidence: dict[str, Any]) -> dic
         else "Catatan pra-submit: ai_used kosong pada draf ini. Netra (DeepSeek Uncensored) wajib tercatat di claims.json sebelum upload final sesuai Handbook Bagian 4."
     )
     pdf.body_para(ai_note)
+    ai_analysis = str(evidence.get("ai_analysis") or "").strip()
+    if ai_analysis:
+        pdf.body_para(f"Ringkasan Analis AI (Netra): {ai_analysis}", size=8.5)
     pdf.body_para(
-        "Pernyataan Integritas: Seluruh bukti direkam secara pasif dari sumber publik tanpa modifikasi DOM, tanpa data pribadi korban, dan dapat diverifikasi ulang dari respons HTTP mentah."
+        "Pernyataan Integritas: Seluruh bukti direkam secara pasif dari sumber publik dan perenderan DOM browser read-only tanpa modifikasi isi, tanpa data pribadi korban, dan dapat diverifikasi ulang dari respons HTTP mentah."
     )
     return pages
 

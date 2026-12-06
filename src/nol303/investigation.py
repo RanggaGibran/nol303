@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+import time
 from typing import Any, Callable
 from urllib.parse import urlparse
 
@@ -283,7 +284,7 @@ def detect_legal_inconsistency(
     }
 
 
-_NETRA_ATTESTATION = "deepseek/deepseek-v4.1-flash:uncensored via api.netra.sh"
+_NETRA_ATTESTATION = "deepseek/deepseek-v4.1-flash:uncensored via api.netraruntime.com"
 
 
 def netra_attestation(settings: Any, *, ran: bool = True) -> str | None:
@@ -297,6 +298,82 @@ def netra_attestation(settings: Any, *, ran: bool = True) -> str | None:
     if host:
         return f"{model} via {host}"
     return _NETRA_ATTESTATION
+
+
+def analyze_with_netra(
+    *,
+    seed_domain: str,
+    title: str,
+    keywords: list[str],
+    quotes: list[str],
+    payments: dict[str, Any],
+    legal_inconsistency: dict[str, Any],
+    cluster_size: int,
+    settings: Any,
+    client: httpx.Client | None = None,
+    max_retries: int = 2,
+    retry_delay: float = 0.8,
+) -> str:
+    """Request a concise OSINT analyst summary from Netra DeepSeek Uncensored (OpenAI-compatible).
+
+    Returns the summary text on HTTP 200, or '' when Netra is unconfigured or temporarily saturated.
+    """
+    base_url = getattr(settings, "ai_base_url", None)
+    api_key = getattr(settings, "ai_api_key", None)
+    if not (base_url and api_key):
+        return ""
+
+    model = getattr(settings, "ai_model", "") or "deepseek/deepseek-v4.1-flash:uncensored"
+    endpoint = str(base_url).rstrip("/") + "/chat/completions"
+    headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
+    fact_lines = [
+        f"Domain: {seed_domain}",
+        f"Title: {title or '-'}",
+        f"Keywords: {', '.join(keywords[:10]) or '-'}",
+        f"Quotes: {'; '.join(quotes[:2]) or '-'}",
+        f"Cluster size: {cluster_size}",
+        f"Payments: banks={len(payments.get('banks') or [])}, ewallets={len(payments.get('ewallets') or [])}, qris={len(payments.get('qris_nmids') or [])}, va={len(payments.get('va_prefixes') or [])}",
+        f"Legal inconsistency: {'; '.join(legal_inconsistency.get('reasons') or []) or 'none'}",
+    ]
+    payload = {
+        "model": model,
+        "temperature": 0.1,
+        "max_tokens": 220,
+        "messages": [
+            {
+                "role": "system",
+                "content": (
+                    "Kamu analis OSINT Hackathon 303. Buat ringkasan faktual 2-3 kalimat Bahasa Indonesia "
+                    "hanya dari bukti yang diberikan: jenis situs ilegal, indikasi pembayaran/klaster, dan titik lemah takedown."
+                ),
+            },
+            {"role": "user", "content": "\n".join(fact_lines)},
+        ],
+    }
+    owns = client is None
+    http_client = client if client is not None else httpx.Client(timeout=float(getattr(settings, "http_timeout", 10.0)))
+    try:
+        for attempt in range(max_retries + 1):
+            try:
+                resp = http_client.post(endpoint, json=payload, headers=headers, timeout=12.0)
+                if resp.status_code in (429, 502, 503, 504) and attempt < max_retries:
+                    if retry_delay > 0:
+                        time.sleep(retry_delay * (attempt + 1))
+                    continue
+                if resp.status_code != 200:
+                    return ""
+                data = resp.json()
+                content = str(data["choices"][0]["message"]["content"] or "").strip()
+                return content[:600]
+            except (httpx.HTTPError, KeyError, IndexError, ValueError, TypeError):
+                if attempt < max_retries and retry_delay > 0:
+                    time.sleep(retry_delay)
+                    continue
+                return ""
+        return ""
+    finally:
+        if owns:
+            http_client.close()
 
 
 def investigate_site(
